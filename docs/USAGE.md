@@ -22,7 +22,7 @@ adb install -r LanCast-android.apk
 
 ### 2.2 首次授权
 
-1. **通知权限**（Android 13+）：用于前台服务常驻通知，必须允许，否则服务无法启动。
+1. **通知权限**（Android 13+）：用于显示前台服务常驻通知和“停止串流”按钮。拒绝不影响串流启动，只是看不到常驻通知（建议允许）。
 2. **录音权限**：仅用于 AudioPlaybackCapture 捕获系统播放的声音。拒绝后仍可串流画面，只是没有声音。
 3. **无障碍服务**：系统设置 → 无障碍 → 已下载的应用 / 已安装的服务 → **LanCast 远程输入** → 打开。
    - 如果没有这个开关或开关灰色：设置 → 应用 → LanCast → 右上角三点 → **允许受限设置**，然后返回无障碍重新打开。
@@ -43,7 +43,7 @@ adb install -r LanCast-android.apk
 
 ### 2.4 保持稳定运行
 
-- 开启串流后 App 会保持屏幕常亮并持有 `PARTIAL_WAKE_LOCK`，请不要手动锁屏；Android 的锁屏/息屏会影响 MediaProjection 与无障碍注入。
+- 串流期间服务持有 `PARTIAL_WAKE_LOCK`（CPU 不休眠）和 `SCREEN_DIM_WAKE_LOCK`（防止系统因超时自动息屏，屏幕会保持变暗常亮，耗电明显）。它不会强行点亮已手动锁屏的手机，请不要手动锁屏；一旦锁屏/息屏，MediaProjection 可能只能录到黑屏，无障碍注入也无法在锁屏上操作。
 - 在系统电池优化中把 LanCast 设为“不优化/允许后台活动”，避免息屏或切换应用后服务被限。
 - 如果通过 Tailscale 连接，确保 Tailscale 在后台没有被省电策略杀掉；关闭“始终开启 VPN”可能导致地址变化。
 - 默认是单活动客户端：第二台已配对设备连上后会**接管**第一台的连接；不会同时推给两台。
@@ -84,8 +84,10 @@ Release 的 `LanCast-ios-unsigned.ipa` 是用 Xcode iPhoneOS SDK 编译、仅做
 2. 将 IPA 拖入 Sideloadly；输入 Apple ID（免费账号即可，不需要付费开发者账号）。
 3. 选择目标 iPhone，按提示输入 Apple ID 密码/双重认证验证码。
 4. 开始签名并安装；首次安装后到 iPhone「设置 → 通用 → VPN 与设备管理」信任对应开发者证书。
-5. 免费账号签名 7 天后失效；重新用 Sideloadly 装一次即可。已付费的 Apple Developer 计划证书有效期更长。
-6. 如要保留 App 数据，重新签名安装时保持相同 Bundle ID（`dev.yg.lancast`），通常可覆盖安装。
+5. iOS 16 及以上首次使用免费账号自签，可能需要到「设置 → 隐私与安全性 → 开发者模式」打开开发者模式并按提示重启手机。
+6. 如果 Sideloadly/AltStore 提示 Bundle ID（`dev.yg.lancast`）已被其他 Team 占用，把 Bundle ID 改成一个唯一的反向域名重签即可（App 内显示的连接功能不受影响）。
+7. 免费账号签名 7 天后失效；重新用 Sideloadly 装一次即可。已付费的 Apple Developer 计划证书有效期更长。
+8. 如要保留 App 数据，重新签名安装时保持相同 Bundle ID（`dev.yg.lancast`），通常可覆盖安装。
 
 ### 方案 B：AltStore / SideStore
 
@@ -175,7 +177,7 @@ Android 旋转屏幕后约 500 ms 内，服务端重建编码器并下发新 CON
 | 黑屏但已连接 | 等待关键帧（iOS 会自动请求）；Android 是否处于锁屏/息屏；某些相机/DRM 画面在 MediaProjection 中被系统置黑；重新开始串流。 |
 | 触控/按键无反应 | Android 无障碍服务未开或被杀；开启后重新连接；Android 13+ 检查“允许受限设置”；部分安全键盘/系统界面禁止注入。 |
 | 文字没进去 | Android 当前没有可编辑焦点；输入框属于 WebView/自绘控件；尝试先点输入框，或改用系统自带输入框。 |
-| 点“开始串流”没弹出投影授权 | Android 13+ 检查通知权限；检查“显示在其他应用上层”是否被某个省电应用阻止；重启 App 重试。 |
+| 点“开始串流”没弹出投影授权 | 先检查是否已在系统弹窗中授予“录制或投射屏幕”；确认无省电策略阻止前台服务和 MediaProjection；Android 13+ 侧载应用若找不到无障碍开关，先“允许受限设置”；重启 App 重试。通知权限被拒绝不会导致服务无法启动，但会看不到常驻通知。 |
 | 更新 APK 后装不上 | CI 每次使用仓库里的自签调试密钥，同一仓库产物签名一致；如果手动删除了 `android/keystore/lancast.jks`，新构建签名会变化，需要先卸载旧版（会清数据）。 |
 
 ### 性能定位
@@ -193,7 +195,7 @@ Android 旋转屏幕后约 500 ms 内，服务端重建编码器并下发新 CON
 
 ### 真机验证建议清单
 
-CI 完成编译、Android 纯 JVM 测试、Python 协议冒烟；以下项目需要在实体设备上确认（当前开发容器没有可用真机/模拟器）：
+CI 会在每次推送时运行 Android 纯 JVM 测试、Python 协议冒烟、APK/IPA 构建、Android 模拟器冷启动冒烟和 iOS 模拟器冷启动冒烟；全部通过后才发布 Release。以下项目仍需要在实体设备上确认：
 
 1. Android 录屏授权后出现画面，锁屏/息屏后状态符合预期；
 2. 60 fps / 16 Mbps 在 5 GHz Wi-Fi 下的延迟与音画同步；

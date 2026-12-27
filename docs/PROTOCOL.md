@@ -32,7 +32,7 @@ AUTH <小写十六进制 HMAC>\n
 OK\n
 ```
 
-失败回 `ERR AUTH\n` 并关闭连接。服务端只允许一个活动客户端；**鉴权成功的新连接会接管旧连接**（旧 Socket 被关闭）。握手总超时 10 秒。行长度上限 128 字节。
+失败回 `ERR AUTH\n` 并关闭连接。服务端只允许一个活动客户端；**鉴权成功的新连接会接管旧连接**（旧 Socket 被关闭）。握手有一个**绝对总截止时间 10 秒**（逐字节慢速发送也不会续命）；参考实现最多同时处理 8 个未鉴权连接，超出时直接关闭新连接。行长度上限 128 字节。
 
 `OK\n` 之后立即切换为二进制帧。服务端在收到 `OK` 后尽快发送 `CONFIG`。
 
@@ -125,7 +125,7 @@ UTF-8 JSON 对象。字段 `t` 表示命令类型。
 - `x`,`y` 为相对**视频内容区域**的归一化坐标，`0.0` 左上，`1.0` 右下；客户端负责把屏幕坐标映射到视频显示矩形（aspect-fit 后）。
 - 服务端负责映射到 Android 物理屏幕像素，向 `AccessibilityService.dispatchGesture` 注入。
 - 客户端发送 `down` 后尽快发送 `move`；移动事件建议不超过 60–90 Hz；松手发 `up`。`cancel` 表示取消本次触控。
-- 服务端在 `down` 后需保持手势存活，直到 `up`/`cancel` 或超时（约 2 秒无事件自动结束）；短按（<300ms 且位移小）按点击处理。客户端不另发 `tap`。
+- **按住心跳**：手指按住不动时客户端每 0.5 秒重发一次当前坐标的 `move`，服务端收到同坐标 `move` 也要刷新手势存活计时。服务端空闲超时取 4 秒（必须明显大于心跳间隔），约 4 秒无任何 `move` 才自动结束；短按（<300ms 且位移小）按点击处理。客户端不另发 `tap`。
 - v1 仅支持单指；双指缩放/双指滚动属于后续版本。
 
 ### 6.2 按键
@@ -176,7 +176,7 @@ UTF-8 JSON。示例：
   `targetHostTime = anchorHost + (pts_us - anchorPtsUs) / 1e6 + playoutDelay`
   其中 `anchorHost = CACurrentMediaTime()`（该帧到达时），`playoutDelay` 默认 0.12 s。
 - 视频使用 `AVSampleBufferDisplayLayer.controlTimebase`（host clock），样本 PTS 设为绝对 `targetHostTime`（秒）；音频使用 `AVAudioPlayerNode.scheduleBuffer(at: AVAudioTime(hostTime: ...))` 对齐到同一 `targetHostTime`。两者共享同一锚点与 `playoutDelay`。
-- 迟到帧（target 已过期）立即播放/显示；音频块的目标时间不能早于上一块结束时间 + 2 ms。
+- 迟到帧（target 已过期）视频立即显示；音频块的实际调度时间取 `max(targetHostTime, 上一块实际结束时间, now + 1ms)`，**不得每块额外加固定间隙**（否则会累积漂移）。音频目标时间比 `now` 晚超过 100 ms 的过期块直接丢弃，等后续块回到时间线；不能把过期音频全部排队顺延。
 - 新 TCP 连接：清空锚点；收到首个媒体帧时重新锚定。CONFIG 更新（旋转）不重锚。
 
 ## 9. 错误处理

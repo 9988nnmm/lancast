@@ -223,6 +223,7 @@ private struct StreamView: View {
     @ObservedObject var client: LanCastClient
     @State private var showTextInput = false
     @State private var textInput = ""
+    @State private var textMode = "append"
     @FocusState private var textFieldFocused: Bool
 
     var body: some View {
@@ -325,6 +326,11 @@ private struct StreamView: View {
                 .background(Color.white.opacity(0.12))
                 .cornerRadius(8)
 
+            Button(textMode == "append" ? "追加" : "替换") {
+                textMode = (textMode == "append") ? "set" : "append"
+            }
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(textMode == "append" ? .white : .orange)
             Button("发送") { sendText() }
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundColor(.cyan)
@@ -388,7 +394,7 @@ private struct StreamView: View {
     private func sendText() {
         let text = textInput
         guard !text.isEmpty else { return }
-        client.sendText(text, mode: "append")
+        client.sendText(text, mode: textMode)
         textInput = ""
     }
 

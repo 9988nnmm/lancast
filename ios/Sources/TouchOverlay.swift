@@ -20,6 +20,8 @@ final class TouchOverlayUIView: UIView {
     private var pendingMovePoint: CGPoint?
     private var pendingWork: DispatchWorkItem?
     private var moveToken: Int = 0
+    private var lastPoint: CGPoint = .zero
+    private var heartbeatTimer: Timer?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -44,13 +46,16 @@ final class TouchOverlayUIView: UIView {
         active = true
         pendingMovePoint = nil
         let point = normalizedPoint(from: touch.location(in: self))
+        lastPoint = point
         lastMoveSentAt = CACurrentMediaTime()
         onTouch?(.down, point)
+        startHeartbeat()
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard active, let touch = touches.first else { return }
         let point = normalizedPoint(from: touch.location(in: self))
+        lastPoint = point
         let now = CACurrentMediaTime()
         let minInterval = 1.0 / 60.0
         let elapsed = now - lastMoveSentAt
@@ -83,6 +88,7 @@ final class TouchOverlayUIView: UIView {
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard active else { return }
         active = false
+        stopHeartbeat()
         cancelPendingMove()
         pendingMovePoint = nil
         let point: CGPoint
@@ -97,6 +103,7 @@ final class TouchOverlayUIView: UIView {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard active else { return }
         active = false
+        stopHeartbeat()
         cancelPendingMove()
         pendingMovePoint = nil
         onTouch?(.cancel, .zero)
@@ -106,6 +113,7 @@ final class TouchOverlayUIView: UIView {
         super.willMove(toWindow: newWindow)
         if newWindow == nil && active {
             active = false
+            stopHeartbeat()
             cancelPendingMove()
             pendingMovePoint = nil
             onTouch?(.cancel, .zero)
@@ -116,6 +124,27 @@ final class TouchOverlayUIView: UIView {
         moveToken &+= 1
         pendingWork?.cancel()
         pendingWork = nil
+    }
+
+    /// 手指按住不动时系统不会产生 touchesMoved；每 0.5s 重发当前点，
+    /// 让 Android 端刷新手势存活时间（否则持续手势会在空闲超时后被自动抬手）。
+    private func startHeartbeat() {
+        stopHeartbeat()
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self = self, self.active else { return }
+            self.onTouch?(.move, self.lastPoint)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        heartbeatTimer = timer
+    }
+
+    private func stopHeartbeat() {
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = nil
+    }
+
+    deinit {
+        heartbeatTimer?.invalidate()
     }
 
     private func normalizedPoint(from point: CGPoint) -> CGPoint {

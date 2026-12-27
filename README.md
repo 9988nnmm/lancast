@@ -53,7 +53,7 @@ LanCast 是一套**完全点对点、无需自建服务器**的本地串流工�
 3. 在 App 里选择帧率/码率（默认 60 fps / 16 Mbps），点 **开始串流**，在系统弹窗允许“录制或投射屏幕”。
 4. 记下屏幕上显示的 **地址**（Wi-Fi IP 或 Tailscale `100.x`）与 **配对码**（`XXXX-XXXX-XX`）。
 
-App 会保持屏幕常亮/持有前台服务与唤醒锁；在通知栏或 App 内点 **停止串流** 即可结束。
+串流期间前台服务持有 CPU 唤醒锁和防自动息屏的屏幕唤醒锁（屏幕保持变暗常亮，耗电明显；不会主动点亮手动锁屏的手机）；在通知栏点 **停止串流** 或 App 内点 **停止串流** 即可结束。
 
 ### 2. 选择网络
 
@@ -106,7 +106,7 @@ Release 里的 `LanCast-ios-unsigned.ipa` 是 **ad-hoc 签名** 的构建产物�
 - iOS 免费账号自签 7 天过期；后台运行、锁屏连续播放、Picture-in-Picture 不在 v1 范围。
 - 未做 iOS 端的 mDNS 自动发现/二维码扫码；手动输入地址与配对码即可。
 - Android 侧只列出 IPv4 地址（Tailscale/局域网地址）。
-- 本仓库的 CI 只做编译与原子的协议冒烟测试；真机音视频同步、触摸注入效果仍需要在目标手机上实测，见 [docs/USAGE.md](docs/USAGE.md#排障与已知限制)。
+- 本仓库的 CI 会运行协议单测/冒烟、编译 APK/IPA，并在 Android 模拟器和 iOS 模拟器里各做一次冷启动检查；真机音视频同步、触摸注入效果仍需要在目标手机上实测，见 [docs/USAGE.md](docs/USAGE.md#排障与已知限制)。
 
 ## 本地构建与测试
 
@@ -125,9 +125,10 @@ bash ios/build.sh
 
 GitHub Actions（`.github/workflows/build.yml`）会在 `main` 分支推送或手动触发时：
 
-1. Ubuntu 上用 SDK 34 + build-tools 生成并签名 `LanCast-android.apk`；
+1. Ubuntu 上跑 Android 纯 JVM 协议测试 + Python 协议冒烟，再用 SDK 34 + build-tools 生成并签名 `LanCast-android.apk`；
 2. macOS 上用 `swiftc` 直接编译 Swift 源码、ad-hoc 签名并打包 `LanCast-ios-unsigned.ipa`；
-3. 两个任务都成功后更新 `lancast-latest` Release 的上述两个文件。
+3. 在 Android 模拟器冷启动 APK、在 iOS 模拟器冷启动 App，并各上传一张截图作为证据；
+4. 以上四个任务都成功后，才更新 `lancast-latest` Release 的上述两个文件。
 
 ## 目录结构
 

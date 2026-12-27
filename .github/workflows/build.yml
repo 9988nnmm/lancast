@@ -42,6 +42,11 @@ jobs:
           ls "$SDK_ROOT/platforms" 2>/dev/null || true
           ls "$SDK_ROOT/build-tools" 2>/dev/null || true
 
+      - name: Run protocol and JVM tests
+        run: |
+          bash android/test/run.sh
+          python3 scripts/smoke_test.py
+
       - name: Build APK (no Gradle)
         run: bash android/build.sh
 
@@ -62,7 +67,7 @@ jobs:
 
   ios:
     name: iOS unsigned IPA
-    runs-on: macos-15
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
@@ -90,7 +95,7 @@ jobs:
 
   ios-simulator:
     name: iOS Simulator launch smoke
-    runs-on: macos-15
+    runs-on: macos-14
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -150,7 +155,7 @@ jobs:
 
   release:
     name: Publish latest release
-    needs: [android, ios]
+    needs: [android, ios, ios-simulator, android-emulator]
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     steps:

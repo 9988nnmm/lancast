@@ -8,3 +8,6 @@ dist/
 .DS_Store
 __pycache__/
 *.pyc
+
+ios/build-sim/
+ios/artifacts/

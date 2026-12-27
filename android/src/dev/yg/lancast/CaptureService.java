@@ -10,6 +10,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.graphics.Point;
+import android.graphics.drawable.Icon;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.MediaCodec;
@@ -132,6 +133,7 @@ public class CaptureService extends Service {
     private volatile AudioCapture audio;
     private volatile StreamServer server;
     private PowerManager.WakeLock wakeLock;
+    private PowerManager.WakeLock screenWakeLock;
 
     private volatile StreamConfig currentConfig;
     private int encWidth;
@@ -270,6 +272,17 @@ public class CaptureService extends Service {
                     wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LanCast:stream");
                     wakeLock.setReferenceCounted(false);
                     wakeLock.acquire();
+                    // 保持屏幕常亮（变暗但不自动熄灭），否则主机息屏后画面与注入都会中断。
+                    // 不设置 ACQUIRE_CAUSES_WAKEUP：用户手动锁屏时不会强行点亮。
+                    try {
+                        //noinspection deprecation
+                        screenWakeLock = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "LanCast:screen");
+                        screenWakeLock.setReferenceCounted(false);
+                        screenWakeLock.acquire();
+                    } catch (Exception e) {
+                        Log.w(TAG, "screen wake lock unavailable: " + e);
+                        screenWakeLock = null;
+                    }
                 }
 
                 StreamServer srv = new StreamServer(pairingCode, PORT, serverListener);
@@ -403,6 +416,17 @@ public class CaptureService extends Service {
             try {
                 if (wl.isHeld()) {
                     wl.release();
+                }
+            } catch (Exception ignored) {
+                // ignore
+            }
+        }
+        PowerManager.WakeLock swl = screenWakeLock;
+        screenWakeLock = null;
+        if (swl != null) {
+            try {
+                if (swl.isHeld()) {
+                    swl.release();
                 }
             } catch (Exception ignored) {
                 // ignore
@@ -706,6 +730,12 @@ public class CaptureService extends Service {
         open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
         PendingIntent pi = PendingIntent.getActivity(this, 0, open, piFlags);
+        Intent stop = new Intent(this, CaptureService.class);
+        stop.setAction(ACTION_STOP);
+        PendingIntent stopPi = PendingIntent.getService(this, 1, stop, piFlags);
+        Notification.Action stopAction = new Notification.Action.Builder(
+                Icon.createWithResource(this, R.drawable.ic_stat_lancast),
+                "停止串流", stopPi).build();
         return new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_lancast)
                 .setContentTitle("LanCast 正在串流")
@@ -713,6 +743,7 @@ public class CaptureService extends Service {
                 .setOngoing(true)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setContentIntent(pi)
+                .addAction(stopAction)
                 .setShowWhen(false)
                 .build();
     }

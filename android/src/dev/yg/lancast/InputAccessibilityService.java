@@ -60,7 +60,8 @@ public class InputAccessibilityService extends AccessibilityService {
 
     private static final long MOVE_INTERVAL_MS = 12;   // ~80 Hz
     private static final long SEGMENT_MS = 12;
-    private static final long IDLE_TIMEOUT_MS = 2000;
+    // iOS 客户端每 0.5s 会发一次同坐标 move 作为按住心跳；空闲超时留足余量。
+    private static final long IDLE_TIMEOUT_MS = 4000;
     private static final long LONG_PRESS_THRESHOLD_MS = 300;
     private static final int MAX_TEXT_CHARS = 4096;
 

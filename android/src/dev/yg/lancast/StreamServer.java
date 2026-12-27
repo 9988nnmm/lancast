@@ -19,9 +19,12 @@ import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Iterator;
+import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -36,6 +39,7 @@ public final class StreamServer {
 
     public static final int DEFAULT_PORT = 27183;
     private static final int HANDSHAKE_TIMEOUT_MS = 10_000;
+    private static final int MAX_HANDSHAKE_CONNECTIONS = 8;
     private static final int MAX_LINE_BYTES = 128;
 
     private static final int MAX_VIDEO_PACKETS = 120;          // ~2 s at 60 fps
@@ -106,7 +110,10 @@ public final class StreamServer {
         ss.bind(new InetSocketAddress("0.0.0.0", port), 8);
         serverSocket = ss;
         running = true;
-        workers = Executors.newCachedThreadPool(new ThreadFactory() {
+        // 有界握手线程池：慢速/恶意握手最多占满这几个线程，后续连接立即关闭，
+        // 避免无限创建线程和堆积未鉴权的 Socket。
+        workers = new ThreadPoolExecutor(0, MAX_HANDSHAKE_CONNECTIONS,
+                30, TimeUnit.SECONDS, new SynchronousQueue<Runnable>(), new ThreadFactory() {
             private int n;
 
             @Override
@@ -173,9 +180,12 @@ public final class StreamServer {
         if (configJson == null) {
             return;
         }
-        Session s = active;
-        if (s != null) {
-            s.flushVideoAndEnqueueConfig(configJson);
+        // 与 adopt() 使用同一把锁：保证“新会话安装 + 初始 CONFIG”和配置更新不会互相丢。
+        synchronized (sessionLock) {
+            Session s = active;
+            if (s != null) {
+                s.flushVideoAndEnqueueConfig(configJson);
+            }
         }
     }
 
@@ -238,6 +248,12 @@ public final class StreamServer {
 
     private void handleConnection(Socket sock) {
         try {
+            if (!running) {
+                closeQuietly(sock);
+                return;
+            }
+            long deadlineNanos = System.nanoTime()
+                    + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
             sock.setTcpNoDelay(true);
             sock.setKeepAlive(true);
             sock.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
@@ -253,7 +269,7 @@ public final class StreamServer {
             os.write(("LANCAST/1 " + nonce + "\n").getBytes(StandardCharsets.US_ASCII));
             os.flush();
 
-            String line = readLine(bis, MAX_LINE_BYTES);
+            String line = readLine(bis, MAX_LINE_BYTES, sock, deadlineNanos);
             boolean ok = false;
             if (line != null && line.startsWith("AUTH ")) {
                 ok = AuthCrypto.verify(pairingCode, nonce, line.substring(5).trim());
@@ -266,6 +282,10 @@ public final class StreamServer {
                 } catch (IOException ignored) {
                     // client already gone
                 }
+                closeQuietly(sock);
+                return;
+            }
+            if (!running) {
                 closeQuietly(sock);
                 return;
             }
@@ -285,19 +305,28 @@ public final class StreamServer {
     }
 
     private void adopt(Session session) {
-        String config = listener.buildConfigJson();
-        session.start(config);
-
-        Session old;
+        Session old = null;
+        boolean installed = false;
         synchronized (sessionLock) {
-            old = active;
-            active = session;
+            // stop() 之后到达的“已鉴权”连接不得重新成为活动会话。
+            if (running) {
+                String config = listener.buildConfigJson();
+                session.start(config);
+                if (!session.isClosed()) {
+                    old = active;
+                    active = session;
+                    installed = true;
+                }
+            }
+        }
+        if (!installed) {
+            session.close();
+            return;
         }
         if (old != null) {
             old.close();
         }
         if (session.isClosed()) {
-            clearActive(session);
             return;
         }
         Log.i(TAG, "client authenticated: " + session.remote);
@@ -309,10 +338,20 @@ public final class StreamServer {
     }
 
     /** Reads one CR/LF terminated line of at most maxBytes bytes (excluding line end). */
-    private static String readLine(InputStream in, int maxBytes) throws IOException {
+    private static String readLine(InputStream in, int maxBytes, Socket sock, long deadlineNanos)
+            throws IOException {
         StringBuilder sb = new StringBuilder();
         int count = 0;
         while (true) {
+            long remainingNanos = deadlineNanos - System.nanoTime();
+            if (remainingNanos <= 0) {
+                return null;
+            }
+            // SO_TIMEOUT 每次读都会重置，所以这里每次读取前都按总截止时间重新设置，
+            // 防止客户端逐字节慢速发送无限续命。
+            long remainingMs = Math.max(1L,
+                    TimeUnit.NANOSECONDS.toMillis(remainingNanos) + 1L);
+            sock.setSoTimeout((int) Math.min(Integer.MAX_VALUE, remainingMs));
             int b = in.read();
             if (b < 0) {
                 return null;

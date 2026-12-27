@@ -63,7 +63,7 @@ iOS 客户端 (dev.yg.lancast, IPA)
 - 触控为单指；暂不支持双指缩放/多指手势、键盘原始按键注入。
 - 文本输入为**整段设置/追加**，不是逐键注入；适合在 iOS 端输入后发送一段文字。Android 13+ 侧载 App 在部分系统上需在「应用信息 → 受限设置」允许无障碍权限。
 - AudioPlaybackCapture 只捕获允许被捕获的媒体播放；部分 App 声明 `allowAudioPlaybackCapture=false` 时无声。Android 10 不支持该 API（minSdk 29 = Android 10，但系统音频捕获要求 Android 10+；实际推荐 Android 11+）。
-- iOS 真机运行测试需要用户设备/证书；CI 只能验证编译与打包。Android 真机运行还需要用户授予录屏、录音、通知、无障碍权限。
+- iOS 真机运行测试需要用户设备/证书；CI 目前验证编译、打包与 iOS 模拟器冷启动（另在 Android 模拟器冷启动 APK）。Android 真机运行还需要用户授予录屏、录音、通知、无障碍权限。
 - 不提供音频回传（iOS→Android 麦克风）与剪贴板双向同步。
 
 ## 目录

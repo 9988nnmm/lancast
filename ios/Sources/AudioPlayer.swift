@@ -20,8 +20,10 @@ final class AudioPlayer {
     private var engineConfigured = false
     private var nodeAttached = false
     private var sessionActivated = false
-    /// 上一块音频被调度到的结束时间（宿主秒），用于保证下一块不早于 结束+2ms。
+    /// 上一块音频被调度到的结束时间（宿主秒），用于保证下一块不与该块重叠。
     private var lastScheduledEndHost: Double = 0
+    /// 超过该延迟的块直接丢弃，避免网络抖动后音频队列越积越多（视频会立即显示迟到帧）。
+    private let maxLateSeconds: Double = 0.10
     private var observers: [NSObjectProtocol] = []
 
     /// 在音频线程上触发；本类会切到主线程再回调。
@@ -127,9 +129,14 @@ final class AudioPlayer {
                 self.playerNode.play()
             }
 
-            // 迟到音频立即播放；目标不能早于上一块结束 + 2ms。
+            // 迟到超过 maxLateSeconds 的块丢弃，等待后续块回到正常时间线。
+            // 不能每块无条件加固定间隙：20 ms 的块加 2 ms 会让音频持续慢 10%。
             let now = CACurrentMediaTime()
-            let earliest = max(self.lastScheduledEndHost + 0.002, now + 0.001)
+            guard targetHostSeconds >= now - self.maxLateSeconds else {
+                return
+            }
+            // 目标不能与上一块重叠，也不能调度到过去；仅以实际结束时间作为下界。
+            let earliest = max(self.lastScheduledEndHost, now + 0.001)
             let hostSeconds = max(targetHostSeconds, earliest)
             let hostTime = AVAudioTime.hostTime(forSeconds: hostSeconds)
             let avTime = AVAudioTime(hostTime: hostTime)

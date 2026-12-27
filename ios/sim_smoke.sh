@@ -67,12 +67,20 @@ if not cands:
     raise SystemExit("no available iPhone simulator found")
 cands.sort(key=lambda x: x[0])
 runtime, name, udid = cands[-1]
-print(udid, file=__import__("sys").stderr)
+print(udid)
 PY
 )"
 
+if [ -z "$UDID" ]; then
+  echo "error: could not determine an available iPhone simulator UDID" >&2
+  xcrun simctl list devices available || true
+  exit 1
+fi
+
 echo "==> boot simulator $UDID"
 xcrun simctl boot "$UDID" 2>/dev/null || true
+# 打开 Simulator.app，保证模拟器设备真正启动（headless bootstatus 在部分 runner 上较慢）。
+open -a Simulator --args -CurrentDeviceUDID "$UDID" || true
 xcrun simctl bootstatus "$UDID" -b
 
 echo "==> install and launch"

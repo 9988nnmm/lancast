@@ -34,9 +34,9 @@ bash test/run.sh       # JVM 协议单测（不需要 Android SDK）
 使用同一证书签名、APK 可以覆盖升级；如果删除它，下一次构建会生成新密钥，覆盖安装前需先卸载旧包。
 该口令是公开的调试口令，任何能拿到仓库的人都可重签此包，因此不要把它当作安全签名，也不要用于任何敏感分发。
 
-容器里 Debian 自带的 `apksigner 0.9` 在本工程参数下只产出 v3 签名块（验证输出 v2=false），
-`minSdk 29` 的 Android 10+ 设备可直接安装（Android 9 起支持 v3）。GitHub Actions 的 CI 产物经核对同样只报告
-`Verified using v3 scheme: true`（`v2: false`）；v2 对 minSdk 29 不是必需的。
+容器里 Debian 自带的 `apksigner 0.9` 在本工程参数下只产出 v3 签名块（验证输出 v2=false）；
+`minSdk 29` 的 Android 10+ 设备可直接安装（Android 9 起支持 v3）。GitHub Actions 使用官方 build-tools 的
+`apksigner`，可能同时带 v2/v3 签名块；两者对 minSdk 29 都可安装。
 如遇只认 v2 的安装器，可改用官方 build-tools 的 apksigner 重新签名并确认 verify 输出：
 
 ```bash
@@ -99,7 +99,7 @@ adb install -r android/build/LanCast-android.apk
 `onStartCommand(ACTION_START)` 同步执行 `startForeground(id, notification, FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)`，
 之后才在管理线程里 `getMediaProjection(resultCode, data)` 并 `registerCallback(...)`。清单声明
 `FOREGROUND_SERVICE` 与 `FOREGROUND_SERVICE_MEDIA_PROJECTION`。停止/系统收回投影时回调 `onStop` → 清理并 `stopSelf()`。
-串流期间持有 `PARTIAL_WAKE_LOCK`，停止时释放。
+串流期间持有 `PARTIAL_WAKE_LOCK`（CPU 不休眠）和 `SCREEN_DIM_WAKE_LOCK`（防止系统超时自动息屏，屏幕保持变暗常亮；不会主动点亮手动锁屏），停止时释放。
 
 ### 2. 编码管线
 
@@ -157,8 +157,9 @@ adb install -r android/build/LanCast-android.apk
 - 坐标：`nx,ny∈[0,1]` → `round(nx*(realW-1))`，真实尺寸与采集端同源（`DisplayUtil.getRealSize`），忽略 `id` 不匹配的 move。
 - **持续拖动**：`down` 立即派发一个 `StrokeDescription(path, 0, 1 ms, willContinue=true)` 的 DOWN（系统会让手势保持
   “按下”状态直到收到 continuation）；`move` 以 ≤约 80 Hz 节流，用 `continueStroke(path(last→new), 0, 12 ms, true)`
-  延续（路径起点严格等于上次已派发点）；`up`/`cancel` 用 `continueStroke(..., false)` 结束；2 s 无事件由
-  idle runnable 自动结束。持续手势每一段都是独立 `GestureDescription`，其开始时间按 `MotionEventInjector`
+  延续（路径起点严格等于上次已派发点）；`up`/`cancel` 用 `continueStroke(..., false)` 结束；4 s 无事件由
+  idle runnable 自动结束（iOS 客户端按住不动时每 0.5 s 发一次同坐标 `move` 作心跳，同坐标 move 只刷新计时）。
+  持续手势每一段都是独立 `GestureDescription`，其开始时间按 `MotionEventInjector`
   的空闲语义取当前 uptime，因此长按/点击时长接近真实时间。
 - **兜底**：若 `dispatchGesture(DOWN)` 返回 false（或手势被系统取消），本轮触控不再派发中间事件，而是在 `up` 时
   整段重放：`<300 ms` 且位移小于 touch slop → 点击；否则按实际按住/移动时长（上限 60 s）重放为一次完整手势，
