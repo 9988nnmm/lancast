@@ -88,6 +88,66 @@ jobs:
           path: ios/build/LanCast-ios-unsigned.ipa
           if-no-files-found: error
 
+  ios-simulator:
+    name: iOS Simulator launch smoke
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and launch in iOS Simulator
+        run: bash ios/sim_smoke.sh
+
+      - name: Upload simulator screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LanCast-ios-simulator-screenshot
+          path: ios/artifacts/ios-simulator.png
+          if-no-files-found: warn
+
+  android-emulator:
+    name: Android emulator launch smoke
+    needs: [android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Android APK
+        uses: actions/download-artifact@v4
+        with:
+          name: LanCast-android
+          path: emulator/apk
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run Android emulator smoke
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -camera-front none
+          script: bash scripts/android_emulator_smoke.sh emulator/apk/LanCast-android.apk screenshots
+
+      - name: Upload Android emulator evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LanCast-android-emulator-evidence
+          path: |
+            screenshots/android-main.png
+            screenshots/android-logcat.txt
+            screenshots/am-start.txt
+          if-no-files-found: warn
+
   release:
     name: Publish latest release
     needs: [android, ios]

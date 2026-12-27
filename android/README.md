@@ -35,8 +35,9 @@ bash test/run.sh       # JVM 协议单测（不需要 Android SDK）
 该口令是公开的调试口令，任何能拿到仓库的人都可重签此包，因此不要把它当作安全签名，也不要用于任何敏感分发。
 
 容器里 Debian 自带的 `apksigner 0.9` 在本工程参数下只产出 v3 签名块（验证输出 v2=false），
-`minSdk 29` 的 Android 10+ 设备可直接安装；官方新版 apksigner 会同时写入 v2+v3。
-如遇旧安装器拒绝，可改用官方 build-tools 的 apksigner 重新签名：
+`minSdk 29` 的 Android 10+ 设备可直接安装（Android 9 起支持 v3）。GitHub Actions 的 CI 产物经核对同样只报告
+`Verified using v3 scheme: true`（`v2: false`）；v2 对 minSdk 29 不是必需的。
+如遇只认 v2 的安装器，可改用官方 build-tools 的 apksigner 重新签名并确认 verify 输出：
 
 ```bash
 apksigner sign --ks keystore/lancast.jks --ks-key-alias lancast \
