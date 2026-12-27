@@ -1,0 +1,10 @@
+# 本地构建产物（CI 会重新生成；Release 资产另存）
+android/build/
+android/test-out/
+ios/build/
+build-out/
+dist/
+.ghci.json
+.DS_Store
+__pycache__/
+*.pyc

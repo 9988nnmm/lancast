@@ -1,0 +1,205 @@
+# LanCast Android 主机端
+
+纯 Android framework Java（无 Gradle、无 AndroidX、无第三方库）实现的 LanCast 主机端。
+手机作为主机，把屏幕（H.264）与系统播放音频（PCM）通过单条 TCP 连接推给 iOS 客户端，
+并接收客户端的触控 / 按键 / 文本指令。
+
+协议见 [`../docs/PROTOCOL.md`](../docs/PROTOCOL.md)，架构见 [`../docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md)。
+包名 `dev.yg.lancast`，minSdk 29（Android 10），targetSdk 34。
+
+## 产物与构建
+
+```bash
+cd /sdcard/dsh/lancast/android
+bash build.sh          # 注意：/sdcard（FUSE）不保留可执行位，请用 bash 调用；Linux 上也可 chmod +x build.sh 后 ./build.sh
+bash test/run.sh       # JVM 协议单测（不需要 Android SDK）
+```
+
+- 产物：`android/build/LanCast-android.apk`
+- 构建流程：`aapt2 compile` → `aapt2 link`（生成 `R.java` + base APK）→ `javac -source 11 -target 11`
+  → `d8 --min-api 29` → 把 `classes.dex` 写入 APK → `zipalign -f -p 4` → `apksigner sign` → 校验。
+- **不依赖 Gradle、不访问网络**。工具自动定位（见 `build.sh` 顶部）：
+  - `android.jar`：`/sdcard/dsh/apkwork/sdk/p/android-34/android.jar` → `$ANDROID_HOME/platforms/android-34` → `$ANDROID_HOME/platforms` 最高版本。
+  - build-tools：`$ANDROID_HOME/build-tools` 最高版本 → `/usr/lib/android-sdk/build-tools/debian` → `PATH`。
+  - `d8`：build-tools 的 `d8` → `/sdcard/dsh/apkwork/sdk/r8.jar`（`com.android.tools.r8.D8`）→ `PATH` → build-tools `lib/d8.jar`。
+- 容器内实测环境：OpenJDK 21、`/usr/lib/android-sdk/build-tools/debian` 的 `aapt2/zipalign/apksigner`（2.19 / 0.9）、
+  `/sdcard/dsh/apkwork/sdk/r8.jar`、Python 3.12（仅用标准库 `zipfile` 写入 `classes.dex`）。
+- GitHub ubuntu runner（Java 17 + SDK 34 + build-tools）同样可用：`ANDROID_HOME` 或 `ANDROID_SDK_ROOT` 指向 SDK 即可。
+
+### 签名密钥（仅调试用）
+
+`keystore/lancast.jks` 不存在时由 `build.sh` 自动生成：PKCS12、RSA 2048、alias `lancast`、
+`storepass=keypass=lancast123`、`dname=CN=LanCast`、有效期 10000 天。
+**这是本地自签调试密钥，仅用于侧载测试，不能用于生产分发。** 仓库现已把该调试密钥一并提交，以便 CI 每次
+使用同一证书签名、APK 可以覆盖升级；如果删除它，下一次构建会生成新密钥，覆盖安装前需先卸载旧包。
+该口令是公开的调试口令，任何能拿到仓库的人都可重签此包，因此不要把它当作安全签名，也不要用于任何敏感分发。
+
+容器里 Debian 自带的 `apksigner 0.9` 在本工程参数下只产出 v3 签名块（验证输出 v2=false），
+`minSdk 29` 的 Android 10+ 设备可直接安装；官方新版 apksigner 会同时写入 v2+v3。
+如遇旧安装器拒绝，可改用官方 build-tools 的 apksigner 重新签名：
+
+```bash
+apksigner sign --ks keystore/lancast.jks --ks-key-alias lancast \
+  --ks-pass pass:lancast123 --key-pass pass:lancast123 \
+  --v2-signing-enabled true --v3-signing-enabled true \
+  --out build/LanCast-android.apk build/aligned.apk
+```
+
+### 构建末尾的校验
+
+`build.sh` 会自动执行并打印：
+
+```bash
+apksigner verify --verbose --print-certs build/LanCast-android.apk
+aapt2 dump badging build/LanCast-android.apk
+aapt2 dump xmltree build/LanCast-android.apk --file AndroidManifest.xml
+# 检查 classes.dex 与 resources.arsc 的存储方式
+```
+
+期望结果：`package: name='dev.yg.lancast'`、`sdkVersion:'29'`、`targetSdkVersion:'34'`、
+6 个 uses-permission（INTERNET / RECORD_AUDIO / FOREGROUND_SERVICE / FOREGROUND_SERVICE_MEDIA_PROJECTION /
+POST_NOTIFICATIONS / WAKE_LOCK）、`launchable-activity: dev.yg.lancast.MainActivity`、
+`CaptureService`（exported=false，foregroundServiceType=mediaProjection）、
+`InputAccessibilityService`（exported=true，BIND_ACCESSIBILITY_SERVICE）、APK 内含 `classes.dex`。
+
+## 安装与首次使用
+
+```bash
+adb install -r android/build/LanCast-android.apk
+```
+
+1. 打开 App，允许「录音」与「通知」（Android 13+）权限。
+2. 打开「无障碍设置」→ 找到「LanCast 远程输入」→ 开启。
+   Android 13+ 侧载应用若开关是灰色的：系统设置 → 应用 → LanCast → 右上角菜单 → **允许受限设置**，再回来开启。
+3. 记下界面上的配对码（10 位 Base32，显示为 `XXXX-XXXX-XX`）与地址（局域网 IP / Tailscale 100.x，端口 27183）。
+4. 点「开始串流」→ 在系统弹窗中允许「录制或投射屏幕」。通知栏出现常驻通知即表示前台服务在运行。
+5. 客户端（iOS）填写地址、端口 27183、配对码（去掉连字符）连接。
+
+## 源码结构
+
+| 文件 | 作用 |
+| --- | --- |
+| `src/dev/yg/lancast/MainActivity.java` | 程序化 UI：地址、配对码、画质、串流控制、无障碍入口；权限与 MediaProjection 授权；500 ms 轮询静态快照 |
+| `src/dev/yg/lancast/CaptureService.java` | `foregroundServiceType=mediaProjection` 前台服务：MediaProjection → VirtualDisplay → MediaCodec(H.264) → AVCC 帧；旋转重建；CONFIG 生成；音频/服务编排 |
+| `src/dev/yg/lancast/StreamServer.java` | `0.0.0.0:27183` TCP 服务：挑战-响应握手（HMAC-SHA256）、单活动客户端接管、每会话读写线程、有界队列与丢帧策略 |
+| `src/dev/yg/lancast/AudioCapture.java` | AudioPlaybackCapture + AudioRecord（48 kHz 立体声 PCM16，960 帧/20 ms），`getTimestamp(TIMEBASE_MONOTONIC)` 推算块首采样时间 |
+| `src/dev/yg/lancast/InputAccessibilityService.java` | 单指持续手势（stroke continuation）、导航键、音量、回车、删除、文本 append/set |
+| `src/dev/yg/lancast/ProtocolFrames.java` | 纯 Java 协议打包/解析：Annex-B 扫描、AVCC 转换、SPS/PPS 提取、帧构造（JVM 可测） |
+| `src/dev/yg/lancast/AuthCrypto.java` | 纯 Java：nonce、HMAC-SHA256、常量时间比较 |
+| `src/dev/yg/lancast/LanCastPrefs.java` | SharedPreferences：配对码、fps、码率、音频开关 |
+| `src/dev/yg/lancast/DisplayUtil.java` | 真实显示尺寸（跟随旋转），采集与输入共用 |
+| `res/xml/accessibility_service_config.xml` | `canPerformGestures=true`、`canRetrieveWindowContent=true` |
+| `test/ProtocolTest.java`, `test/ServerTest.java`, `test/run.sh` | 纯 JVM 协议单测（帧格式 / AVCC / SPS-PPS / HMAC / 握手 / 队列丢帧 / 单活动客户端接管） |
+
+## 关键实现说明
+
+### 1. 前台服务与 Android 14 顺序
+
+`onStartCommand(ACTION_START)` 同步执行 `startForeground(id, notification, FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)`，
+之后才在管理线程里 `getMediaProjection(resultCode, data)` 并 `registerCallback(...)`。清单声明
+`FOREGROUND_SERVICE` 与 `FOREGROUND_SERVICE_MEDIA_PROJECTION`。停止/系统收回投影时回调 `onStop` → 清理并 `stopSelf()`。
+串流期间持有 `PARTIAL_WAKE_LOCK`，停止时释放。
+
+### 2. 编码管线
+
+- `MediaCodec.createByCodecName(...)` 选第一个声明 `COLOR_FormatSurface` 的 AVC 编码器（找不到则回退默认编码器）。
+- 首次配置尝试：`Baseline profile + AVCLevel51 + CBR + KEY_I_FRAME_INTERVAL=2 + KEY_REPEAT_PREVIOUS_FRAME_AFTER=100ms +
+  KEY_PRIORITY=0(rt)`；失败后重试**不带 profile**；再失败用最小配置（仅颜色格式/码率/帧率/关键帧间隔）。
+- 分辨率对齐到 8 的倍数（编码器兼容），VirtualDisplay 用 `AUTO_MIRROR|PUBLIC` 把显示内容缩放到该尺寸；
+  CONFIG 报告的是对齐后的编码尺寸，输入坐标按归一化映射回真实显示尺寸。
+- 输出线程循环 `dequeueOutputBuffer(10 ms)`：
+  - `INFO_OUTPUT_FORMAT_CHANGED` → 从 `csd-0/csd-1` 提取 SPS(7)/PPS(8)；
+  - `BUFFER_FLAG_CODEC_CONFIG` → 只提取 SPS/PPS，不作为视频帧发送；
+  - 其它缓冲 → Annex-B NAL 扫描（兼容 3/4 字节起始码、剥离尾随 0）→ 4 字节长度前缀 AVCC，同时从关键帧里
+    捕获 SPS/PPS（去重）；任何配置变化先让服务下发新 CONFIG（服务端会先清空队列里旧分辨率的视频帧），再发帧；
+  - 在 CONFIG 就绪前到达的帧一律丢弃，保证“首帧前必有 CONFIG”。
+- **时间戳**：每个编码器世代在第一帧输出时判定一次——若 `BufferInfo.presentationTimeUs` 与
+  `System.nanoTime()/1000` 相差 ≤5 s，认为编码器 PTS 已在同一时钟域（offset=0）；否则以当前 `nanoTime` 为锚点
+  （offset = now − pts），把它拉回 `System.nanoTime()` 时钟域。服务级 `AtomicLong lastVideoPtsUs` 保证跨旋转重建单调递增。
+  音频 PTS 直接取自 `AudioRecord.getTimestamp(TIMEBASE_MONOTONIC)`，同样属于 `CLOCK_MONOTONIC` 域。
+- **旋转/尺寸变化**：`HandlerThread` 每 500 ms 用 `Display.getRealSize` 检查一次；与当前编码尺寸不同则
+  释放旧 VirtualDisplay/Surface/Codec（先停输出线程），用新尺寸重建，随后请求同步帧并发送新 CONFIG。
+  时间戳不重置；会话 id 整个串流周期不变。
+
+### 3. 音频
+
+- 需要 `RECORD_AUDIO` 运行时权限；`AudioPlaybackCaptureConfiguration` 放行 `USAGE_MEDIA/GAME/UNKNOWN`。
+- `AudioRecord`：48 kHz、立体声、PCM16、内部缓冲 ≥ max(4×20 ms, 2×minBufferSize)，独立线程 `READ_BLOCKING`
+  每次 3840 字节（20 ms），线程优先级 `URGENT_AUDIO`。
+- PTS：读块后调用 `getTimestamp(ts, TIMEBASE_MONOTONIC)`，用 `ts.framePosition` 与“本块首帧序号”的差换算到块首采样时间；
+  失败则 `nanoTime/1000 − 块时长`，并做单调钳制。
+- 发送路径只做“构造帧 + 入有界队列”，网络写在自己的线程；音频队列满时丢最旧的音频块。
+- 未授权 / 初始化失败 / 运行中失败：`audio=false` 继续视频；CONFIG 中 `audio` 反映实际状态；
+  运行中失败还会发 `STATUS {"t":"audio","enabled":false}`；UI 状态行显示原因。
+
+### 4. TCP 服务与队列
+
+- 握手：`LANCAST/1 <32 hex nonce>\n` → 读一行（≤128 字节，`soTimeout=10 s`）→ `AUTH <hex>` →
+  `HMAC-SHA256(key=UTF-8(配对码), msg=UTF-8(nonce))` → `MessageDigest.isEqual` 比较（容忍大写十六进制）→
+  `OK\n` 或 `ERR AUTH\n` 并关闭。握手线程失败不会触碰当前活动连接。
+- 单活动客户端：鉴权成功的新会话先入队 CONFIG 并启动自己的读写线程，然后原子替换 `active` 并关闭旧 Socket。
+- 新连接建立后：立即下发按当前编码/音频状态实时生成的 CONFIG（不是写死缓存副本，避免音频状态过期），
+  并由服务请求编码器立即出 IDR；新 CONFIG（旋转）同样先清空旧视频队列再入队 CONFIG，随后由编码器出 IDR。
+- 帧写入：`TCP_NODELAY`；每会话一个写线程（`DataOutputStream(BufferedOutputStream 64 KB)`，每帧 flush）；
+  读线程解析 CONTROL（长度上限 16 MiB，JSON 解析失败或长度非法则关闭该连接），其它类型丢弃。
+- 队列（与会话一一对应，有界）：
+  - 视频：最多 120 帧且 ≤8 MiB；满时**丢新非关键帧**；新关键帧到达时优先淘汰最旧的非关键帧（不够再淘汰最旧关键帧），
+    尽量保留最新关键帧。视频队列计数/字节数在出队时扣减。
+  - 音频：最多 100 块（约 2 s），满时丢最旧。
+  - STATUS：最多 64 条，丢最旧；CONFIG 永不丢弃且与视频队列变更在同一把队列锁内完成，保证顺序。
+- 丢帧计数在 `StreamServer.Stats` 中累加（`videoDropped` / `audioDropped` / `statusDropped`），UI 状态行显示前两项。
+- 写失败/EOF/坏帧：关闭会话、清空队列，若它是活动会话则清空 `active` 等待重连；编码器与音频继续运行。
+
+### 5. 无障碍输入
+
+- `InputAccessibilityService` 静态实例；所有 CONTROL 处理 post 到主线程。
+- 坐标：`nx,ny∈[0,1]` → `round(nx*(realW-1))`，真实尺寸与采集端同源（`DisplayUtil.getRealSize`），忽略 `id` 不匹配的 move。
+- **持续拖动**：`down` 立即派发一个 `StrokeDescription(path, 0, 1 ms, willContinue=true)` 的 DOWN（系统会让手势保持
+  “按下”状态直到收到 continuation）；`move` 以 ≤约 80 Hz 节流，用 `continueStroke(path(last→new), 0, 12 ms, true)`
+  延续（路径起点严格等于上次已派发点）；`up`/`cancel` 用 `continueStroke(..., false)` 结束；2 s 无事件由
+  idle runnable 自动结束。持续手势每一段都是独立 `GestureDescription`，其开始时间按 `MotionEventInjector`
+  的空闲语义取当前 uptime，因此长按/点击时长接近真实时间。
+- **兜底**：若 `dispatchGesture(DOWN)` 返回 false（或手势被系统取消），本轮触控不再派发中间事件，而是在 `up` 时
+  整段重放：`<300 ms` 且位移小于 touch slop → 点击；否则按实际按住/移动时长（上限 60 s）重放为一次完整手势，
+  保证 tap / 短滑 / 长按可用。continuation 被拒时在当前位置重新 DOWN 接管。
+- 按键：`back/home/recents/notifications` → `performGlobalAction`；`volume_up/down/mute` →
+  `AudioManager.adjustStreamVolume(STREAM_MUSIC, …)`（不弹系统音量 UI，避免进入串流画面）；
+  `enter` → 焦点可编辑节点 `ACTION_IME_ENTER`（API 30+，旧系统回 notice）；
+  `delete` → 焦点可编辑节点文本按 `offsetByCodePoints(len, -1)` 去掉最后一个 Unicode code point 后 `ACTION_SET_TEXT`；
+  `text` → 焦点可编辑节点 `ACTION_SET_TEXT`（`append` 默认追加、`set` 替换，上限 4096 字符），随后 `ACTION_SET_SELECTION`
+  把光标放到末尾。没有可编辑焦点时不动作并回 `STATUS notice`（`level=warn`）。
+- 服务端处理：`ping → STATUS {"t":"pong"}`；`keyframe → MediaCodec.setParameters(KEY_REQUEST_SYNC_FRAME)`；
+  未知 `t` 忽略；无障碍未开启时 key/text 回 notice，触控静默忽略。
+
+### 6. 配对码
+
+`LanCastPrefs`：10 位 RFC4648 Base32（`A-Z2-7`，`SecureRandom`），持久化在 SharedPreferences `lancast/pairing_code`，
+显示加连字符；仅未串流时可重置，重置后旧配对码立即失效（新串流启动时读取）。
+HMAC 的 key 就是这 10 个字符（去连字符、大写原样），客户端输入配对码后需按显示的大小写使用。
+
+## 已知限制 / 未在真机验证的项
+
+本环境没有 Android 设备，以下均只经过编译、打包、JVM 单测与静态检查，**未做真机运行验证**：
+
+1. 真机是否允许 `Display.getRealSize` 与 `getResources().getDisplayMetrics().densityDpi` 组合出稳定的
+   VirtualDisplay 捕获（部分厂商对非标准尺寸/密度会黑屏或拉伸；分辨率已做 8 倍数对齐）。
+2. `MediaCodec` 各厂商编码器对 `KEY_PROFILE/KEY_LEVEL`、`KEY_BITRATE_MODE=CBR`、`KEY_REPEAT_PREVIOUS_FRAME_AFTER`、
+   `KEY_PRIORITY` 的接受度（已做三级回退）；个别编码器 `csd-0` 不带起始码等情况会影响 SPS/PPS 提取。
+3. 编码器 PTS 是否稳定落在 `CLOCK_MONOTONIC`（5 s 判定 + 首帧锚点兜底）；若编码器在流中重置内部 PTS 而不换编码器，
+   单调钳制只能保证递增，不能保证与真实时间对齐。
+4. `AudioRecord.getTimestamp(TIMEBASE_MONOTONIC)` 在 AudioPlaybackCapture 上的精度/是否可用因设备而异
+   （有 `framePosition` 映射与降级路径）；AudioRecord 缓冲区溢出丢帧时该映射会出现偏差。
+5. AudioPlaybackCapture 只对允许被捕获的 App 生效；部分 App 会静音（系统限制）；`USAGE_UNKNOWN` 在部分 ROM 上可能
+   让初始化失败而被捕获为“音频不可用”。Android 10 的音频捕获行为未实测（目标设备以 Android 11+ 为主）。
+6. 无障碍持续手势在真机桌面/各 App 上的流畅度、点击识别与长按识别；兜底路径下拖动是“松手时整段重放”，
+   不满足实时拖动，正常路径依赖系统对 `willContinue` 手势的保持行为（AOSP MotionEventInjector 已核对源码，但未上真机）。
+7. `ACTION_SET_TEXT` 对 WebView / 部分自定义输入框可能无效（返回 false 时已回 notice）。
+8. Android 13+「受限设置」需用户手动允许无障碍；界面只提示，不会也不能自动开启。
+9. 未验证项：多用户/分屏/画中画、折叠屏动态分辨率、USB 反向网络、IPv6 地址（仅列出 IPv4）、
+   Tailscale 应用未启动时 100.x 地址不可用。
+10. 握手的 `pairingCode` 大小写敏感：客户端需要按 App 显示的大写字母输入；若客户端做小写化会鉴权失败。
+
+## 安全说明
+
+协议本身只做挑战-响应鉴权（HMAC-SHA256），不加密音视频、控制与文本；跨公网请使用 Tailscale/WireGuard 或可信局域网。
+配对码是唯一凭据，重置配对码会使旧客户端无法重连。服务监听 `0.0.0.0:27183`，没有 IP 白名单。

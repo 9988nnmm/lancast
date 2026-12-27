@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LanCast</string>
+    <string name="accessibility_label">LanCast 远程输入</string>
+    <string name="accessibility_description">供 LanCast 客户端远程执行单指触控、导航键、音量调节和文本输入。</string>
+</resources>
