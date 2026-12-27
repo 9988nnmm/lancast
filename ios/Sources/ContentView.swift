@@ -229,7 +229,11 @@ private struct StreamView: View {
     var body: some View {
         GeometryReader { geo in
             let barHeight: CGFloat = 56
-            let videoArea = CGSize(width: max(geo.size.width, 1), height: max(geo.size.height - barHeight, 1))
+            // 画幅按 CONFIG 的实际宽高比自动 aspect-fit；旋转/分辨率变化时
+            // client.config 更新会驱动这里重新布局。输入面板出现时也避让。
+            let bottomInset = barHeight + (showTextInput ? 64 : 0)
+            let videoArea = CGSize(width: max(geo.size.width, 1),
+                                   height: max(geo.size.height - bottomInset, 1))
             let sourceSize = CGSize(width: CGFloat(client.config?.width ?? 0), height: CGFloat(client.config?.height ?? 0))
             let contentRect = aspectFitRect(content: sourceSize, in: videoArea)
 

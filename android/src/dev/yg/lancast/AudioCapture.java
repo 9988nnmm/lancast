@@ -6,7 +6,6 @@ import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioPlaybackCaptureConfiguration;
 import android.media.AudioRecord;
-import android.media.AudioTimestamp;
 import android.media.projection.MediaProjection;
 import android.os.Process;
 import android.util.Log;
@@ -109,9 +108,12 @@ final class AudioCapture {
     private void loop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
         final byte[] buf = new byte[BLOCK_BYTES];
-        final AudioTimestamp ts = new AudioTimestamp();
-        long framesRead = 0;
-        long lastPtsUs = 0;
+        // 只锚定一次采集起点，之后严格按采样计数推进时间线。
+        // AudioRecord.getTimestamp()/framePosition 在不少设备的 playback-capture 路径上
+        // 与 read() 返回的帧数并不同步，逐块用它换算会让 PTS 忽前忽后；iOS 按 PTS
+        // 绝对排程时表现为“电音/延迟越来越大”。采样计数时钟与采样内容天然一致。
+        long basePtsUs = -1L;
+        long framesTotal = 0;
         String reason = null;
         try {
             while (running) {
@@ -123,33 +125,17 @@ final class AudioCapture {
                     break;
                 }
                 int frames = n / BYTES_PER_FRAME;
-                long blockFirstFrame = framesRead;
-                framesRead += frames;
-
-                long ptsUs;
-                boolean haveTs = false;
-                try {
-                    if (record.getTimestamp(ts, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS
-                            && ts.nanoTime > 0) {
-                        haveTs = true;
-                        long tsUs = ts.nanoTime / 1000L;
-                        long diffFrames = ts.framePosition - blockFirstFrame;
-                        ptsUs = tsUs - (diffFrames * 1_000_000L) / SAMPLE_RATE;
-                    } else {
-                        ptsUs = 0;
-                    }
-                } catch (Exception e) {
-                    haveTs = false;
-                    ptsUs = 0;
+                if (frames <= 0) {
+                    continue;
                 }
-                if (!haveTs) {
-                    // Fallback: block completion time minus the block duration.
-                    ptsUs = System.nanoTime() / 1000L - (frames * 1_000_000L) / SAMPLE_RATE;
+                n = frames * BYTES_PER_FRAME;
+                if (basePtsUs < 0) {
+                    // 第一块 read 返回时，该块正好采完；回推其块首的 CLOCK_MONOTONIC 时间。
+                    basePtsUs = System.nanoTime() / 1000L
+                            - (frames * 1_000_000L) / SAMPLE_RATE;
                 }
-                if (ptsUs <= lastPtsUs) {
-                    ptsUs = lastPtsUs + 1;
-                }
-                lastPtsUs = ptsUs;
+                long ptsUs = basePtsUs + (framesTotal * 1_000_000L) / SAMPLE_RATE;
+                framesTotal += frames;
                 sink.offerAudio(ptsUs, buf, n);
             }
         } catch (Exception e) {

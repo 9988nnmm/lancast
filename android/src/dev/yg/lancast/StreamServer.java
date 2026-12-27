@@ -19,7 +19,9 @@ import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Iterator;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
@@ -45,6 +47,7 @@ public final class StreamServer {
     private static final int MAX_VIDEO_PACKETS = 120;          // ~2 s at 60 fps
     private static final long MAX_VIDEO_BYTES = 8L * 1024 * 1024;
     private static final int MAX_AUDIO_PACKETS = 100;          // ~2 s at 20 ms blocks
+    private static final int MAX_AUDIO_LINK_PACKETS = 24;      // 独立音频通道：最多约 0.48 s
     private static final int MAX_STATUS_PACKETS = 64;
 
     private static final int KIND_VIDEO = 0;
@@ -87,6 +90,7 @@ public final class StreamServer {
     private final AtomicLong audioDropped = new AtomicLong();
     private final AtomicLong statusDropped = new AtomicLong();
     private final AtomicLong framesQueued = new AtomicLong();
+    private volatile AudioLink audioLink;
 
     private volatile boolean running;
     private volatile Session active;
@@ -134,9 +138,15 @@ public final class StreamServer {
         closeQuietly(serverSocket);
         serverSocket = null;
         Session s;
+        AudioLink a;
         synchronized (sessionLock) {
             s = active;
             active = null;
+            a = audioLink;
+            audioLink = null;
+        }
+        if (a != null) {
+            a.close();
         }
         if (s != null) {
             s.close();
@@ -203,7 +213,19 @@ public final class StreamServer {
 
     public void sendAudio(byte[] frame) {
         Session s = active;
-        if (s != null && !s.isClosed()) {
+        if (s == null || s.isClosed()) {
+            return;
+        }
+        if (s.splitAudio) {
+            // v2 客户端：音频走独立 TCP 连接，不再与视频共享队列和 socket 缓冲。
+            AudioLink a = audioLink;
+            if (a != null && a.ownerSession == s) {
+                a.offer(frame);
+            } else {
+                audioDropped.incrementAndGet();
+            }
+        } else {
+            // 兼容旧客户端：音频仍复用主连接。
             s.offerAudio(frame);
         }
     }
@@ -271,8 +293,22 @@ public final class StreamServer {
 
             String line = readLine(bis, MAX_LINE_BYTES, sock, deadlineNanos);
             boolean ok = false;
+            boolean audioRole = false;
+            boolean splitAudio = false;
             if (line != null && line.startsWith("AUTH ")) {
-                ok = AuthCrypto.verify(pairingCode, nonce, line.substring(5).trim());
+                // AUTH <hmac> [caps]。caps 包含 a2 表示客户端支持独立音频通道。
+                String[] parts = line.substring(5).trim().split("\\s+");
+                if (parts.length >= 1) {
+                    ok = AuthCrypto.verify(pairingCode, nonce, parts[0]);
+                }
+                for (int i = 1; i < parts.length; i++) {
+                    if ("a2".equals(parts[i])) {
+                        splitAudio = true;
+                    }
+                }
+            } else if (line != null && line.startsWith("AUDIO ")) {
+                audioRole = true;
+                ok = AuthCrypto.verify(pairingCode, nonce, line.substring(6).trim());
             }
             if (!ok) {
                 Log.w(TAG, "handshake rejected from " + sock.getInetAddress());
@@ -289,11 +325,22 @@ public final class StreamServer {
                 closeQuietly(sock);
                 return;
             }
+            if (audioRole) {
+                handleAudioConnection(sock, bis, os);
+                return;
+            }
             os.write("OK\n".getBytes(StandardCharsets.US_ASCII));
             os.flush();
 
+            // 音频通道不需要大发送缓冲；主通道给视频留 256 KiB 左右即可，
+            // 避免 1 MiB 应用层积压把视频本身延迟推高。
+            try {
+                sock.setSendBufferSize(256 * 1024);
+            } catch (Exception ignored) {
+                // best effort
+            }
             sock.setSoTimeout(0);
-            Session session = new Session(this, sock, bis, os);
+            Session session = new Session(this, sock, bis, os, splitAudio);
             adopt(session);
         } catch (SocketTimeoutException e) {
             Log.w(TAG, "handshake timeout");
@@ -301,6 +348,59 @@ public final class StreamServer {
         } catch (Exception e) {
             Log.w(TAG, "handshake error: " + e);
             closeQuietly(sock);
+        }
+    }
+
+    /** 客户端已通过 AUDIO <hmac> 鉴权；把这条连接绑定到当前支持独立音频的主会话。 */
+    private void handleAudioConnection(Socket sock, InputStream in, OutputStream os) {
+        try {
+            sock.setSendBufferSize(64 * 1024);
+        } catch (Exception ignored) {
+            // best effort
+        }
+        Session owner;
+        AudioLink link;
+        AudioLink old = null;
+        synchronized (sessionLock) {
+            owner = active;
+            if (!running || owner == null || owner.isClosed() || !owner.splitAudio) {
+                owner = null;
+                link = null;
+            } else {
+                link = new AudioLink(owner, sock, in, os);
+                old = audioLink;
+                audioLink = link;
+            }
+        }
+        if (link == null) {
+            try {
+                os.write("ERR NO_SESSION\n".getBytes(StandardCharsets.US_ASCII));
+                os.flush();
+            } catch (IOException ignored) {
+                // ignore
+            }
+            closeQuietly(sock);
+            return;
+        }
+        try {
+            os.write("OK\n".getBytes(StandardCharsets.US_ASCII));
+            os.flush();
+            sock.setSoTimeout(0);
+            if (old != null) {
+                old.close();
+            }
+            link.start();
+        } catch (IOException e) {
+            Log.w(TAG, "audio link handshake failed: " + e);
+            link.close();
+        }
+    }
+
+    private void detachAudioLink(AudioLink link) {
+        synchronized (sessionLock) {
+            if (audioLink == link) {
+                audioLink = null;
+            }
         }
     }
 
@@ -401,11 +501,19 @@ public final class StreamServer {
 
     void onSessionClosed(Session session) {
         boolean wasActive;
+        AudioLink link = null;
         synchronized (sessionLock) {
             wasActive = active == session;
             if (wasActive) {
                 active = null;
             }
+            if (audioLink != null && audioLink.ownerSession == session) {
+                link = audioLink;
+                audioLink = null;
+            }
+        }
+        if (link != null) {
+            link.close();
         }
         if (wasActive) {
             Log.i(TAG, "client disconnected: " + session.remote);
@@ -447,6 +555,7 @@ public final class StreamServer {
         private final InputStream in;
         private final OutputStream out;
         final String remote;
+        final boolean splitAudio;
 
         private final Object qLock = new Object();
         private final ArrayDeque<Packet> queue = new ArrayDeque<>();
@@ -460,11 +569,12 @@ public final class StreamServer {
         private Thread rxThread;
         private Thread txThread;
 
-        Session(StreamServer owner, Socket socket, InputStream in, OutputStream out) {
+        Session(StreamServer owner, Socket socket, InputStream in, OutputStream out, boolean splitAudio) {
             this.owner = owner;
             this.socket = socket;
             this.in = in;
             this.out = out;
+            this.splitAudio = splitAudio;
             this.remote = socket.getInetAddress().getHostAddress() + ":" + socket.getPort();
         }
 
@@ -681,17 +791,9 @@ public final class StreamServer {
                         if (closed) {
                             break;
                         }
-                        p = queue.pollFirst();
+                        p = takeNextPriorityLocked();
                         if (p == null) {
                             continue;
-                        }
-                        if (p.kind == KIND_VIDEO) {
-                            videoCount--;
-                            videoBytes -= p.data.length;
-                        } else if (p.kind == KIND_AUDIO) {
-                            audioCount--;
-                        } else if (p.kind == KIND_STATUS) {
-                            statusCount--;
                         }
                     }
                     dos.write(p.data);
@@ -705,6 +807,47 @@ public final class StreamServer {
             } finally {
                 close();
             }
+        }
+
+        /**
+         * 从队列中选下一帧：AUDIO > CONFIG > STATUS > VIDEO。
+         * 音频包很小；即便仍走主连接（旧客户端），也不应排在大视频帧后面等队头。
+         * 调用者必须持有 qLock。
+         */
+        private Packet takeNextPriorityLocked() {
+            Packet p = pollKindLocked(KIND_AUDIO);
+            if (p == null) {
+                p = pollKindLocked(KIND_CONFIG);
+            }
+            if (p == null) {
+                p = pollKindLocked(KIND_STATUS);
+            }
+            if (p == null && !queue.isEmpty()) {
+                p = queue.pollFirst();
+            }
+            if (p != null) {
+                if (p.kind == KIND_VIDEO) {
+                    videoCount--;
+                    videoBytes -= p.data.length;
+                } else if (p.kind == KIND_AUDIO) {
+                    audioCount--;
+                } else if (p.kind == KIND_STATUS) {
+                    statusCount--;
+                }
+            }
+            return p;
+        }
+
+        private Packet pollKindLocked(int kind) {
+            Iterator<Packet> it = queue.iterator();
+            while (it.hasNext()) {
+                Packet p = it.next();
+                if (p.kind == kind) {
+                    it.remove();
+                    return p;
+                }
+            }
+            return null;
         }
 
         // ---------------- reader ----------------
@@ -796,6 +939,111 @@ public final class StreamServer {
                 this.data = data;
                 this.keyframe = keyframe;
             }
+        }
+    }
+
+    /**
+     * 独立音频输出通道（仅服务端 -> 客户端）。
+     * 音频 20 ms 一块、约 1.5 Mbps，不需要视频那样的大缓冲；小队列 + 小 socket 缓冲
+     * 保证网络抖动时优先丢旧音频，而不是积压成几秒延迟或堵住视频。
+     */
+    private final class AudioLink {
+        final Session ownerSession;
+        private final Socket socket;
+        private final InputStream in;
+        private final OutputStream out;
+        private final ArrayBlockingQueue<byte[]> queue =
+                new ArrayBlockingQueue<>(MAX_AUDIO_LINK_PACKETS);
+        private final AtomicBoolean closed = new AtomicBoolean(false);
+        private Thread txThread;
+        private Thread rxThread;
+
+        AudioLink(Session ownerSession, Socket socket, InputStream in, OutputStream out) {
+            this.ownerSession = ownerSession;
+            this.socket = socket;
+            this.in = in;
+            this.out = out;
+        }
+
+        void start() {
+            if (closed.get()) {
+                return;
+            }
+            txThread = new Thread(this::writeLoop, "LanCast-audio-tx");
+            txThread.setDaemon(true);
+            txThread.start();
+            rxThread = new Thread(this::readLoop, "LanCast-audio-rx");
+            rxThread.setDaemon(true);
+            rxThread.start();
+        }
+
+        void offer(byte[] frame) {
+            if (frame == null || closed.get()) {
+                return;
+            }
+            if (queue.offer(frame)) {
+                return;
+            }
+            // 满了：丢最旧的一块，保留最新音频。
+            if (queue.poll() != null) {
+                recordAudioDrop();
+            }
+            if (!queue.offer(frame)) {
+                recordAudioDrop();
+            }
+        }
+
+        private void writeLoop() {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
+            try {
+                while (!closed.get()) {
+                    byte[] frame = queue.take();
+                    out.write(frame);
+                    out.flush();
+                    recordFrameQueued();
+                }
+            } catch (Exception e) {
+                if (!closed.get()) {
+                    Log.d(TAG, "audio tx ended (" + ownerSession.remote + "): " + e.getMessage());
+                }
+            } finally {
+                close();
+            }
+        }
+
+        private void readLoop() {
+            try {
+                byte[] scratch = new byte[64];
+                while (!closed.get()) {
+                    int n = in.read(scratch);
+                    if (n < 0) {
+                        break;
+                    }
+                }
+            } catch (Exception ignored) {
+                // socket 关闭或被对端断开
+            } finally {
+                close();
+            }
+        }
+
+        void close() {
+            if (!closed.compareAndSet(false, true)) {
+                return;
+            }
+            queue.clear();
+            try {
+                socket.close();
+            } catch (Exception ignored) {
+                // ignore
+            }
+            if (txThread != null) {
+                txThread.interrupt();
+            }
+            if (rxThread != null) {
+                rxThread.interrupt();
+            }
+            detachAudioLink(this);
         }
     }
 }

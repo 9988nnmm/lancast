@@ -59,6 +59,7 @@ public final class ServerTest {
 
         try {
             testHandshakeAndFraming(server, port, listener);
+            testSplitAudioChannel(server, port);
             testBadHandshakeDoesNotAffectClient(server, port);
             testControlAndMalformedJson(server, port, listener);
             testTakeover(server, port);
@@ -72,6 +73,47 @@ public final class ServerTest {
         if (failed != 0) {
             System.exit(1);
         }
+    }
+
+    private static void testSplitAudioChannel(StreamServer server, int port) throws Exception {
+        Client primary = new Client(port);
+        check("OK".equals(primary.handshake(PAIR, "a2")), "v2 client authenticates with a2 capability");
+        check(primary.readFrame(2000) != null, "v2 client gets initial CONFIG");
+
+        Client badAudio = new Client(port);
+        check("ERR AUTH".equals(badAudio.audioHandshake("WRONGCODE1")),
+                "audio role with wrong HMAC rejected");
+        badAudio.close();
+
+        byte[] pcm = {1, 2, 3, 4, 5, 6, 7, 8};
+        byte[] audioFrame = ProtocolFrames.buildAudioFrame(1_000_000L, pcm, 0, pcm.length);
+        server.sendAudio(audioFrame); // 尚无音频通道：应直接丢弃，不能出现在主连接上
+        byte[] annexB = {0, 0, 0, 1, 0x41, 0x11};
+        server.sendVideo(ProtocolFrames.buildVideoFrame(1_000_000L, false, annexB, 0, annexB.length,
+                null, null), false);
+        Frame primaryFrame = primary.readFrame(2000);
+        check(primaryFrame != null && primaryFrame.type == ProtocolFrames.TYPE_VIDEO,
+                "split-v2 primary connection carries video, audio no longer shares its queue");
+
+        Client audio = new Client(port);
+        check("OK".equals(audio.audioHandshake(PAIR)), "AUDIO role authenticates on separate TCP connection");
+        server.sendAudio(audioFrame);
+        Frame a = audio.readFrame(2000);
+        check(a != null && a.type == ProtocolFrames.TYPE_AUDIO
+                        && java.util.Arrays.equals(a.payload, java.util.Arrays.copyOfRange(audioFrame, 5, audioFrame.length)),
+                "audio arrives on the dedicated audio connection");
+
+        byte[] annexB2 = {0, 0, 0, 1, 0x41, 0x22};
+        server.sendVideo(ProtocolFrames.buildVideoFrame(2_000_000L, false, annexB2, 0, annexB2.length,
+                null, null), false);
+        Frame pv = primary.readFrame(2000);
+        check(pv != null && pv.type == ProtocolFrames.TYPE_VIDEO,
+                "primary keeps receiving only non-audio frames after split audio attaches");
+
+        primary.close();
+        waitUntil(() -> !server.hasClient(), 2000);
+        check(audio.isClosedByPeer(), "primary disconnect closes the dedicated audio channel");
+        audio.close();
     }
 
     private static void testHandshakeAndFraming(StreamServer server, int port, FakeListener listener) throws Exception {
@@ -360,12 +402,30 @@ public final class ServerTest {
         }
 
         String handshake(String pair) throws IOException {
+            return handshake(pair, null);
+        }
+
+        String handshake(String pair, String caps) throws IOException {
             String line = readLine();
             if (line == null || !line.startsWith("LANCAST/1 ")) {
                 return "BAD-GREETING:" + line;
             }
             String nonce = line.substring(10);
-            out.write(("AUTH " + AuthCrypto.hmacHex(pair, nonce) + "\n").getBytes(StandardCharsets.US_ASCII));
+            String auth = "AUTH " + AuthCrypto.hmacHex(pair, nonce)
+                    + (caps != null && !caps.isEmpty() ? " " + caps : "");
+            out.write((auth + "\n").getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            return readLine();
+        }
+
+        String audioHandshake(String pair) throws IOException {
+            String line = readLine();
+            if (line == null || !line.startsWith("LANCAST/1 ")) {
+                return "BAD-GREETING:" + line;
+            }
+            String nonce = line.substring(10);
+            out.write(("AUDIO " + AuthCrypto.hmacHex(pair, nonce) + "\n")
+                    .getBytes(StandardCharsets.US_ASCII));
             out.flush();
             return readLine();
         }

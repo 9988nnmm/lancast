@@ -23,7 +23,8 @@ final class AudioPlayer {
     /// 上一块音频被调度到的结束时间（宿主秒），用于保证下一块不与该块重叠。
     private var lastScheduledEndHost: Double = 0
     /// 超过该延迟的块直接丢弃，避免网络抖动后音频队列越积越多（视频会立即显示迟到帧）。
-    private let maxLateSeconds: Double = 0.10
+    /// 独立音频通道 + 自适应时钟下，单块迟到 200 ms 以上才丢弃。
+    private let maxLateSeconds: Double = 0.20
     private var observers: [NSObjectProtocol] = []
 
     /// 在音频线程上触发；本类会切到主线程再回调。
@@ -253,6 +254,8 @@ final class AudioPlayer {
         do {
             try session.setCategory(.playback, mode: .default, options: [])
             try session.setPreferredSampleRate(48000)
+            // 缩短输出 IO 缓冲，减少音频链路固定延迟（设备可能按硬件粒度取值）。
+            try session.setPreferredIOBufferDuration(0.005)
             try session.setActive(true)
             sessionActivated = true
         } catch {

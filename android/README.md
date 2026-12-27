@@ -1,7 +1,7 @@
 # LanCast Android 主机端
 
 纯 Android framework Java（无 Gradle、无 AndroidX、无第三方库）实现的 LanCast 主机端。
-手机作为主机，把屏幕（H.264）与系统播放音频（PCM）通过单条 TCP 连接推给 iOS 客户端，
+手机作为主机，把屏幕（H.264）通过主 TCP 连接、系统播放音频（PCM）通过独立 TCP 音频连接推给 iOS 客户端，
 并接收客户端的触控 / 按键 / 文本指令。
 
 协议见 [`../docs/PROTOCOL.md`](../docs/PROTOCOL.md)，架构见 [`../docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md)。
@@ -81,9 +81,9 @@ adb install -r android/build/LanCast-android.apk
 | 文件 | 作用 |
 | --- | --- |
 | `src/dev/yg/lancast/MainActivity.java` | 程序化 UI：地址、配对码、画质、串流控制、无障碍入口；权限与 MediaProjection 授权；500 ms 轮询静态快照 |
-| `src/dev/yg/lancast/CaptureService.java` | `foregroundServiceType=mediaProjection` 前台服务：MediaProjection → VirtualDisplay → MediaCodec(H.264) → AVCC 帧；旋转重建；CONFIG 生成；音频/服务编排 |
+| `src/dev/yg/lancast/CaptureService.java` | `foregroundServiceType=mediaProjection` 前台服务：MediaProjection → 共享 VirtualDisplay → 可热切换的 MediaCodec(H.264) → AVCC 帧；旋转时只重建编码器；CONFIG 生成；音频/服务编排 |
 | `src/dev/yg/lancast/StreamServer.java` | `0.0.0.0:27183` TCP 服务：挑战-响应握手（HMAC-SHA256）、单活动客户端接管、每会话读写线程、有界队列与丢帧策略 |
-| `src/dev/yg/lancast/AudioCapture.java` | AudioPlaybackCapture + AudioRecord（48 kHz 立体声 PCM16，960 帧/20 ms），`getTimestamp(TIMEBASE_MONOTONIC)` 推算块首采样时间 |
+| `src/dev/yg/lancast/AudioCapture.java` | AudioPlaybackCapture + AudioRecord（48 kHz 立体声 PCM16，960 帧/20 ms），首块用 `nanoTime()` 定锚、之后按采样计数递推稳定 PTS（不再逐块取 getTimestamp） |
 | `src/dev/yg/lancast/InputAccessibilityService.java` | 单指持续手势（stroke continuation）、导航键、音量、回车、删除、文本 append/set |
 | `src/dev/yg/lancast/ProtocolFrames.java` | 纯 Java 协议打包/解析：Annex-B 扫描、AVCC 转换、SPS/PPS 提取、帧构造（JVM 可测） |
 | `src/dev/yg/lancast/AuthCrypto.java` | 纯 Java：nonce、HMAC-SHA256、常量时间比较 |
@@ -117,27 +117,34 @@ adb install -r android/build/LanCast-android.apk
 - **时间戳**：每个编码器世代在第一帧输出时判定一次——若 `BufferInfo.presentationTimeUs` 与
   `System.nanoTime()/1000` 相差 ≤5 s，认为编码器 PTS 已在同一时钟域（offset=0）；否则以当前 `nanoTime` 为锚点
   （offset = now − pts），把它拉回 `System.nanoTime()` 时钟域。服务级 `AtomicLong lastVideoPtsUs` 保证跨旋转重建单调递增。
-  音频 PTS 直接取自 `AudioRecord.getTimestamp(TIMEBASE_MONOTONIC)`，同样属于 `CLOCK_MONOTONIC` 域。
-- **旋转/尺寸变化**：`HandlerThread` 每 500 ms 用 `Display.getRealSize` 检查一次；与当前编码尺寸不同则
-  释放旧 VirtualDisplay/Surface/Codec（先停输出线程），用新尺寸重建，随后请求同步帧并发送新 CONFIG。
-  时间戳不重置；会话 id 整个串流周期不变。
+  音频 PTS 改用稳定采样时钟（见下节）。
+- **旋转/尺寸变化**：`HandlerThread` 每 500 ms 用 `Display.getRealSize` 检查一次；尺寸连续 250 ms 不变后，
+  新建编码器（prepare 成功）→ `VirtualDisplay.resize`（若宽高比变了）→ `VirtualDisplay.setSurface(新 Surface)`
+  → 启动新输出线程 → 释放旧编码器（仅 `setSurface(null)` 解绑，**不释放共享 VirtualDisplay**）。
+  新 CONFIG 发布后立即 `requestSyncFrame()`。MediaProjection 和 VirtualDisplay 在整个串流期间只创建一次，
+  避免重建虚拟屏导致投放会话失效/断流。时间戳不重置；会话 id 不变。
 
 ### 3. 音频
 
 - 需要 `RECORD_AUDIO` 运行时权限；`AudioPlaybackCaptureConfiguration` 放行 `USAGE_MEDIA/GAME/UNKNOWN`。
 - `AudioRecord`：48 kHz、立体声、PCM16、内部缓冲 ≥ max(4×20 ms, 2×minBufferSize)，独立线程 `READ_BLOCKING`
   每次 3840 字节（20 ms），线程优先级 `URGENT_AUDIO`。
-- PTS：读块后调用 `getTimestamp(ts, TIMEBASE_MONOTONIC)`，用 `ts.framePosition` 与“本块首帧序号”的差换算到块首采样时间；
-  失败则 `nanoTime/1000 − 块时长`，并做单调钳制。
+- PTS：不再逐块依赖 `AudioRecord.getTimestamp`（其 framePosition 可能落后/跳动，导致音频 PTS 前跳、iOS 批量丢块或越排越晚）。
+  第一块读完后以 `System.nanoTime()/1000 − 块采样数×1e6/48000` 定一次基准，之后严格按已读采样帧数递推
+  `baseUs + framesRead*1e6/48000`；完全单调、块间严格 20 ms，不受线程调度和 getTimestamp 行为影响。
 - 发送路径只做“构造帧 + 入有界队列”，网络写在自己的线程；音频队列满时丢最旧的音频块。
 - 未授权 / 初始化失败 / 运行中失败：`audio=false` 继续视频；CONFIG 中 `audio` 反映实际状态；
   运行中失败还会发 `STATUS {"t":"audio","enabled":false}`；UI 状态行显示原因。
 
 ### 4. TCP 服务与队列
 
-- 握手：`LANCAST/1 <32 hex nonce>\n` → 读一行（≤128 字节，`soTimeout=10 s`）→ `AUTH <hex>` →
+- 握手：`LANCAST/1 <32 hex nonce>\n` → 读一行（≤128 字节，`soTimeout=10 s`）→ `AUTH <hex> [a2]` →
   `HMAC-SHA256(key=UTF-8(配对码), msg=UTF-8(nonce))` → `MessageDigest.isEqual` 比较（容忍大写十六进制）→
   `OK\n` 或 `ERR AUTH\n` 并关闭。握手线程失败不会触碰当前活动连接。
+- **独立音频通道**：主连接带 `a2` 能力位后，客户端再连一条 TCP，同一握手改为 `AUDIO <hex>\n`；
+  校验通过且当前主会话支持 `a2` 时回 `OK\n` 并绑定为当前会话的 AudioLink，之后只在该连接上写 TYPE_AUDIO 帧。
+  AudioLink 有独立 24 块（约 480 ms）环形队列、64 KB 发送缓冲和 `LanCast-audio-tx` 线程（优先级 `URGENT_AUDIO`），
+  主会话关闭/替换时自动关闭；断线后客户端可重连替换旧 AudioLink。未声明 `a2` 的旧客户端仍在主连接上收音频（兼容）。
 - 单活动客户端：鉴权成功的新会话先入队 CONFIG 并启动自己的读写线程，然后原子替换 `active` 并关闭旧 Socket。
 - 新连接建立后：立即下发按当前编码/音频状态实时生成的 CONFIG（不是写死缓存副本，避免音频状态过期），
   并由服务请求编码器立即出 IDR；新 CONFIG（旋转）同样先清空旧视频队列再入队 CONFIG，随后由编码器出 IDR。
@@ -146,8 +153,10 @@ adb install -r android/build/LanCast-android.apk
 - 队列（与会话一一对应，有界）：
   - 视频：最多 120 帧且 ≤8 MiB；满时**丢新非关键帧**；新关键帧到达时优先淘汰最旧的非关键帧（不够再淘汰最旧关键帧），
     尽量保留最新关键帧。视频队列计数/字节数在出队时扣减。
-  - 音频：最多 100 块（约 2 s），满时丢最旧。
+  - 音频（旧客户端主连接路径）：最多 100 块（约 2 s），满时丢最旧；`a2` 模式下改走独立 AudioLink，满时也丢最旧。
   - STATUS：最多 64 条，丢最旧；CONFIG 永不丢弃且与视频队列变更在同一把队列锁内完成，保证顺序。
+- 写线程每轮优先取音频（仅旧客户端主连接路径）、再取 CONFIG/STATUS、最后取视频；`a2` 模式下音频完全走独立连接，
+  视频的 TCP 背压不会再挡住音频。
 - 丢帧计数在 `StreamServer.Stats` 中累加（`videoDropped` / `audioDropped` / `statusDropped`），UI 状态行显示前两项。
 - 写失败/EOF/坏帧：关闭会话、清空队列，若它是活动会话则清空 `active` 等待重连；编码器与音频继续运行。
 
@@ -181,7 +190,7 @@ HMAC 的 key 就是这 10 个字符（去连字符、大写原样），客户端
 
 ## 已知限制 / 未在真机验证的项
 
-本环境没有 Android 设备，以下均只经过编译、打包、JVM 单测与静态检查，**未做真机运行验证**：
+CI 目前只在 Android 模拟器里验证冷启动和首屏；以下项目仍需在实体手机上确认（主机横竖屏旋转与音频同步尤其需要真机）：
 
 1. 真机是否允许 `Display.getRealSize` 与 `getResources().getDisplayMetrics().densityDpi` 组合出稳定的
    VirtualDisplay 捕获（部分厂商对非标准尺寸/密度会黑屏或拉伸；分辨率已做 8 倍数对齐）。
@@ -189,8 +198,8 @@ HMAC 的 key 就是这 10 个字符（去连字符、大写原样），客户端
    `KEY_PRIORITY` 的接受度（已做三级回退）；个别编码器 `csd-0` 不带起始码等情况会影响 SPS/PPS 提取。
 3. 编码器 PTS 是否稳定落在 `CLOCK_MONOTONIC`（5 s 判定 + 首帧锚点兜底）；若编码器在流中重置内部 PTS 而不换编码器，
    单调钳制只能保证递增，不能保证与真实时间对齐。
-4. `AudioRecord.getTimestamp(TIMEBASE_MONOTONIC)` 在 AudioPlaybackCapture 上的精度/是否可用因设备而异
-   （有 `framePosition` 映射与降级路径）；AudioRecord 缓冲区溢出丢帧时该映射会出现偏差。
+4. 音频采样时钟以首块 read 返回时刻定锚；若设备在 read 前预缓冲较大，起播锚点可能有几十毫秒偏差（不累积）。整条
+   AudioLink 断线会自动重连；重连空档内音频缺失属预期。
 5. AudioPlaybackCapture 只对允许被捕获的 App 生效；部分 App 会静音（系统限制）；`USAGE_UNKNOWN` 在部分 ROM 上可能
    让初始化失败而被捕获为“音频不可用”。Android 10 的音频捕获行为未实测（目标设备以 Android 11+ 为主）。
 6. 无障碍持续手势在真机桌面/各 App 上的流畅度、点击识别与长按识别；兜底路径下拖动是“松手时整段重放”，

@@ -1,7 +1,8 @@
 # LanCast iOS 客户端
 
 零第三方依赖的原生 Swift iOS App：直连 Android 主机（LAN / Tailscale）的 TCP 串流端口，
-用 VideoToolbox 硬解 H.264、AVAudioEngine 播放 PCM，并通过单指触摸/按键/文本反向操控 Android。
+主连接收视频/控制，另开一条 TCP 音频连接收 PCM；用 VideoToolbox 硬解 H.264、AVAudioEngine 低延迟播放，
+并通过单指触摸/按键/文本反向操控 Android。画面在竖屏/横屏下始终按最新 CONFIG 等比适配窗口，旋转后触摸坐标自动重算。
 协议与架构见 `../docs/PROTOCOL.md` 与 `../docs/ARCHITECTURE.md`。
 
 ## 文件
@@ -12,10 +13,11 @@ ios/
     AppDelegate.swift      @main UIKit 入口（返回 SceneDelegate 的场景配置）
     SceneDelegate.swift    UIScene 生命周期入口（UIWindow + UIHostingController）
     ContentView.swift      连接页 + 串流页（SwiftUI）
-    LanCastClient.swift    NWConnection 握手/鉴权/帧解析/控制发送 + 状态机
-    PlaybackClock.swift    音视频共享的宿主时钟锚点（120ms playoutDelay）
+    LanCastClient.swift    主 NWConnection 握手（AUTH … a2）/帧解析/控制发送/统计 + 状态机
+    AudioChannel.swift     第二条 NWConnection（AUDIO 角色）、独立帧解析与断线自动重连
+    PlaybackClock.swift    音视频共享的宿主时钟锚点（90ms playoutDelay，连续迟到自动重基准）
     VideoRenderer.swift    AVSampleBufferDisplayLayer + VideoToolbox H.264 + timebase
-    AudioPlayer.swift      AVAudioEngine/AVAudioPlayerNode，PCM s16le → Float32 调度
+    AudioPlayer.swift      AVAudioEngine/AVAudioPlayerNode，PCM s16le → Float32 调度（低 IO 缓冲、迟到丢弃阈值 200ms）
     TouchOverlay.swift     透明 UIView 触摸层（60Hz 节流，归一化坐标）
     Models.swift           CONFIG/统计模型、Data 大端读取
   Info.plist               模板（bundle id dev.yg.lancast，最低 iOS 15.0，iPhone+iPad）
@@ -74,12 +76,12 @@ mkdir -p build/ipa/Payload && cp -R build/LanCast.app build/ipa/Payload/
 1. Android 端开启串流（默认 TCP 27183），记下屏幕显示的 host IP 和配对码；
 2. iOS 连接页填主机（局域网 `192.168.x.x`，或 Tailscale `100.x.x.x`）、端口、配对码（可省连字符，自动转大写），点「连接」；
 3. 连接成功后进入串流页：点击/滑动视频区即单指触控；底部工具栏为 返回/主页/最近/通知/音量−/音量+/键盘/断开；「键盘」展开文字输入框（支持中文输入法），发送、删除、回车。
-4. 旋转：服务端发送新 CONFIG，客户端刷新解码器并更新宽高比，时间轴锚点保持不变。解码失败会自动 flush 并请求关键帧。
+4. 旋转：服务端发送新 CONFIG，客户端刷新解码器并更新宽高比（按 `videoSize` 等比适配整个视频区），AudioChannel 与 PlaybackClock 不中断；触摸层始终覆盖新的视频矩形，坐标按新矩形归一化。解码失败会自动 flush 并请求关键帧。
 
 ## 说明与边界
 
 - 协议传输不加密，跨公网请使用 Tailscale；配对码即 HMAC 密钥（比较码去连字符后按 UTF-8 参与计算）。
-- 触摸为单指；文本为整段 append，不是逐键注入。
+- 触摸为单指；文本为整段“追加”或“替换”，不是逐键注入。
 - 需要 iOS 15.0+，arm64。无图标（系统使用默认占位图标）。
 - 断线/出错会清理连接并停止音视频，界面回到连接页显示错误原因。
 - 本工程只使用 iOS 15.0 及以下可用的 API（`@FocusState` 等 SwiftUI API 为 iOS 15 引入），未使用 iOS 16+ API。

@@ -5,7 +5,8 @@ LanCast 是一套**完全点对点、无需自建服务器**的本地串流工�
 - **Android 主机端 APK**：采集屏幕（H.264 硬编码）和系统播放声音（AudioPlaybackCapture，48 kHz 立体声 PCM），开启一个 TCP 端口等客户端来连。
 - **iOS 客户端 IPA**：原生 Swift App（UIKit + SwiftUI + VideoToolbox + AVAudioEngine），**不是网页**；用硬件解码 H.264、按同一宿主时钟播放 PCM，并把单指触摸、导航键、音量、文本输入发回 Android。
 - 两端直连：**同一个 Wi-Fi 局域网**，或者双方都加入**同一个 Tailscale tailnet**（用 `100.x.x.x` 地址）。不需要公网服务器、中继、Frp、WebRTC 信令或安装证书。
-- 画质：默认 **H.264 CBR、60 fps、16 Mbps**，可在 Android 端切 30/60 fps 与 8/16/24 Mbps；单条 TCP 连接同时承载音视频和控制，避免多路复用带来的抖动。视频队列有上限并优先丢非关键帧，网络跟不上时不会无限堆积延迟。
+- 画质：默认 **H.264 CBR、60 fps、16 Mbps**，可在 Android 端切 30/60 fps 与 8/16/24 Mbps。音频走**独立 TCP 通道**（同一端口 `27183` 的第二条连接，`AUTH ... a2` 协商），视频/控制走主连接：音频不会被视频积压和 TCP 头阻塞拖慢；发送端音频队列随时丢弃最旧块，iOS 端使用 90 ms 自适应播放时钟与迟到重基准。
+- 旋转与画幅：Android 端**始终复用同一个 MediaProjection 虚拟屏**（`VirtualDisplay.setSurface` 热切换编码器输入），分辨率变化时只重建编码器并在新 CONFIG 后立刻强制 IDR，避免重建虚拟屏引起断流；iOS 画面按最新 CONFIG 分辨率**等比自适应**，旋转后自动重新计算触摸坐标，不断音频通道。
 
 > 当前仓库的 Release 提供：`LanCast-android.apk`（可直接安装）与 `LanCast-ios-unsigned.ipa`（ad-hoc 签名的 IPA，真机安装需用你自己的 Apple ID 重签，见下文）。
 
@@ -23,13 +24,15 @@ LanCast 是一套**完全点对点、无需自建服务器**的本地串流工�
 │                                                         │ AVCC 帧  │
 │ AudioPlaybackCapture → AudioRecord (48k stereo PCM16)  ─┼─────────┤
 │ AccessibilityService ← CONTROL JSON ← StreamServer :27183         │
+│   ├─ 主连接：CONFIG / VIDEO / STATUS / CONTROL                   │
+│   └─ 音频连接：AUDIO（AUTH … a2 协商后独立 TCP）                 │
 └──────────────────────────────────────────────────────────┬────────┘
-                                                      单条 TCP（局域网 / Tailscale）
+                                          主 TCP + 音频 TCP（局域网 / Tailscale）
 ┌──────────────────────────────────────────────────────────┴────────┐
 │ iOS App（Swift，无第三方依赖）                                    │
-│ NWConnection → 握手/HMAC → 帧解析                                 │
+│ 主/音频两条 NWConnection → 握手/HMAC → 帧解析                     │
 │   VIDEO → AVSampleBufferDisplayLayer（VideoToolbox 硬解）         │
-│   AUDIO → AVAudioEngine / AVAudioPlayerNode（按宿主时间绝对调度）  │
+│   AUDIO → AudioChannel → AVAudioEngine（自适应时钟 + 90ms 缓冲）   │
 │ 触摸层 UIView / 按键 / 文本 → CONTROL JSON → Android              │
 └───────────────────────────────────────────────────────────────────┘
 ```
@@ -91,8 +94,8 @@ Release 里的 `LanCast-ios-unsigned.ipa` 是 **ad-hoc 签名** 的构建产物�
 
 - 无服务器直连 TCP；LAN 与 Tailscale 均可用；不依赖云、无流量中转。
 - H.264 Surface 硬编码 + VideoToolbox 硬解，默认 60 fps / 16 Mbps，可选 8/16/24 Mbps；CBR 优先并自动回退到设备支持的配置。
-- 系统音频捕获（48 kHz 立体声 PCM），音视频共享同一宿主时钟锚点，带 ~120 ms 播放缓冲；网络抖动时音频顺延，视频迟到帧尽快显示。
-- 旋转/分辨率变化时自动重建编码器并下发新 CONFIG，iOS 重建解码器、保持时间轴连续。
+- 系统音频捕获（48 kHz 立体声 PCM，Android 端按采样计数生成稳定 PTS）。音频走独立 TCP 连接，不与视频共用发送队列；iOS 用 90 ms 自适应宿主时钟播放缓冲，连续迟到时整体重基准，避免音频越拖越远或被持续丢弃。
+- 旋转/分辨率变化时只重建编码器并热切换 `VirtualDisplay` 的 Surface（不重建虚拟屏）；新 CONFIG 之后立即强制 IDR，iOS 重建解码器并按新宽高比自适应画幅，触摸坐标同步按视频矩形归一化。
 - 单指触控（点击、长按、滑动、实时拖动），导航键、通知栏、媒体音量、文本写入/删除/回车。
 - 单活动客户端：新的鉴权成功连接会接管旧连接；配对码持久化并按需重置；握手表单超时与常量时间比较。
 - Android 端码率/帧率/音频开关在开始串流前可调；通知与 UI 显示连接状态、分辨率、Mbps、fps、丢帧。

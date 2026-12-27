@@ -62,7 +62,8 @@ public class CaptureService extends Service {
 
     private static final String CHANNEL_ID = "lancast_stream";
     private static final int NOTIFICATION_ID = 27183;
-    private static final long SIZE_CHECK_INTERVAL_MS = 500;
+    private static final long SIZE_CHECK_INTERVAL_MS = 250;
+    private static final long REBUILD_COOLDOWN_MS = 800;
 
     private static final int AUDIO_SAMPLE_RATE = AudioCapture.SAMPLE_RATE;
     private static final int AUDIO_CHANNELS = AudioCapture.CHANNELS;
@@ -129,6 +130,8 @@ public class CaptureService extends Service {
     // ---- pipeline ----
     private volatile MediaProjection projection;
     private MediaProjection.Callback projectionCallback;
+    /** 整个串流会话只创建一次；旋转/分辨率变化通过 resize + setSurface 切换编码器。 */
+    private VirtualDisplay virtualDisplay;
     private volatile Encoder encoder;
     private volatile AudioCapture audio;
     private volatile StreamServer server;
@@ -138,6 +141,9 @@ public class CaptureService extends Service {
     private volatile StreamConfig currentConfig;
     private int encWidth;
     private int encHeight;
+    private int pendingWidth;
+    private int pendingHeight;
+    private long lastRebuildAttemptMs;
 
     private volatile boolean audioActive;
     private volatile String audioError;
@@ -301,15 +307,28 @@ public class CaptureService extends Service {
                 running = true;
 
                 Encoder e = new Encoder(encWidth, encHeight);
-                encoder = e;
-                if (!e.start()) {
+                if (!e.prepare()) {
                     String err = e.lastError != null ? e.lastError : "编码器启动失败";
-                    encoder = null;
                     running = false;
                     throw new IllegalStateException(err);
                 }
+                encoder = e;
+                int density = getResources().getDisplayMetrics().densityDpi;
+                int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR
+                        | DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC;
+                VirtualDisplay vd = projection.createVirtualDisplay("LanCast",
+                        encWidth, encHeight, density, flags, e.inputSurface, null, mgrHandler);
+                if (vd == null) {
+                    running = false;
+                    throw new IllegalStateException("创建虚拟屏幕失败");
+                }
+                virtualDisplay = vd;
+                e.startOutput();
                 e.requestSyncFrame();
 
+                pendingWidth = 0;
+                pendingHeight = 0;
+                lastRebuildAttemptMs = 0;
                 mgrHandler.postDelayed(sizeCheck, SIZE_CHECK_INTERVAL_MS);
                 Log.i(TAG, "streaming started: " + encWidth + "x" + encHeight + " @" + fps
                         + "fps " + bitrateMbps + "Mbps audio=" + audioActive);
@@ -376,6 +395,20 @@ public class CaptureService extends Service {
         Handler h = mgrHandler;
         if (h != null) {
             h.removeCallbacks(sizeCheck);
+        }
+        VirtualDisplay vd = virtualDisplay;
+        virtualDisplay = null;
+        if (vd != null) {
+            try {
+                vd.setSurface(null);
+            } catch (Exception ignored) {
+                // ignore
+            }
+            try {
+                vd.release();
+            } catch (Exception ignored) {
+                // ignore
+            }
         }
         Encoder e = encoder;
         encoder = null;
@@ -451,11 +484,26 @@ public class CaptureService extends Service {
                 int w = align(p.x);
                 int h = align(p.y);
                 if (w != encWidth || h != encHeight) {
-                    Log.i(TAG, "display size changed: " + encWidth + "x" + encHeight + " -> " + w + "x" + h);
-                    rebuildEncoder(w, h);
-                } else if (server != null && server.hasClient()) {
-                    // periodically refresh drop counters for the UI
-                    publish();
+                    // 连续两次看到同一个新尺寸才切换，避开旋转过程中的瞬时尺寸。
+                    if (w == pendingWidth && h == pendingHeight) {
+                        long now = System.currentTimeMillis();
+                        if (now - lastRebuildAttemptMs >= REBUILD_COOLDOWN_MS) {
+                            Log.i(TAG, "display size stable: " + encWidth + "x" + encHeight
+                                    + " -> " + w + "x" + h);
+                            pendingWidth = 0;
+                            pendingHeight = 0;
+                            rebuildEncoder(w, h);
+                        }
+                    } else {
+                        pendingWidth = w;
+                        pendingHeight = h;
+                    }
+                } else {
+                    pendingWidth = 0;
+                    pendingHeight = 0;
+                    if (server != null && server.hasClient()) {
+                        publish();
+                    }
                 }
             } catch (Exception ex) {
                 Log.w(TAG, "size check failed", ex);
@@ -466,33 +514,82 @@ public class CaptureService extends Service {
         }
     };
 
-    /** Called on the manager thread only. */
+    /**
+     * 仅由 manager 线程调用。只复用同一个 VirtualDisplay：
+     * 新建编码器 → resize + setSurface 切换 → 旧编码器停止。
+     * 这样不会因为旋转而重建 MediaProjection 虚拟屏；失败时保留旧编码器并返回，
+     * 由 sizeCheck 在冷却后重试，而不是结束串流。
+     */
     private void rebuildEncoder(int w, int h) {
         synchronized (opLock) {
             if (!running) {
                 return;
             }
+            VirtualDisplay vd = virtualDisplay;
+            if (vd == null) {
+                return;
+            }
             Encoder old = encoder;
-            encoder = null;
-            if (old != null) {
-                old.release();
+            Encoder e = new Encoder(w, h);
+            lastRebuildAttemptMs = System.currentTimeMillis();
+            if (!e.prepare()) {
+                String msg = e.lastError != null ? e.lastError : "编码器初始化失败";
+                Log.w(TAG, "encoder rebuild prepare failed for " + w + "x" + h + ": " + msg);
+                lastError = msg;
+                notifyWarn("切换画幅暂时失败，保留原画面并自动重试：" + msg);
+                publish();
+                return;
+            }
+            // 先切换引用：旧编码器此后即使再吐出帧也会被 handleOutput 丢弃。
+            encoder = e;
+            boolean resized = false;
+            try {
+                if (w != encWidth || h != encHeight) {
+                    int density = getResources().getDisplayMetrics().densityDpi;
+                    vd.resize(w, h, density);
+                    resized = true;
+                }
+                vd.setSurface(e.inputSurface);
+            } catch (Exception ex) {
+                Log.w(TAG, "virtual display surface/rotation switch failed", ex);
+                // 回滚到旧编码器：恢复引用、旧 surface 和旧尺寸。
+                encoder = old;
+                try {
+                    if (old != null && old.inputSurface != null) {
+                        vd.setSurface(old.inputSurface);
+                        if (resized) {
+                            vd.resize(encWidth, encHeight,
+                                    getResources().getDisplayMetrics().densityDpi);
+                        }
+                        old.requestSyncFrame();
+                    }
+                } catch (Exception rollbackEx) {
+                    Log.w(TAG, "rollback virtual display failed", rollbackEx);
+                }
+                e.release();
+                String msg = ex.getMessage() != null ? ex.getMessage() : ex.toString();
+                lastError = "切换画幅失败：" + msg;
+                notifyWarn("切换画幅失败，保留原画面并自动重试：" + msg);
+                publish();
+                return;
             }
             encWidth = w;
             encHeight = h;
-            Encoder e = new Encoder(w, h);
-            encoder = e;
-            if (!e.start()) {
-                String msg = e.lastError != null ? e.lastError : "编码器重建失败";
-                lastError = msg;
-                encoder = null;
-                running = false;
-                cleanupLocked();
-                publish();
-                stopSelf();
-                return;
-            }
+            lastError = null;
+            e.startOutput();
             e.requestSyncFrame();
+            if (old != null) {
+                old.release();
+            }
+            Log.i(TAG, "encoder rebuilt: " + w + "x" + h + " (shared VirtualDisplay kept)");
             publish();
+        }
+    }
+
+    private void notifyWarn(String msg) {
+        StreamServer srv = server;
+        if (srv != null) {
+            srv.sendStatus(noticeJson("warn", msg));
         }
     }
 
@@ -577,10 +674,8 @@ public class CaptureService extends Service {
         if (srv != null) {
             srv.updateConfig(json);
         }
-        if (from.sentAnyFrame) {
-            // SPS/PPS changed mid-stream: make sure the decoder gets a fresh IDR right after.
-            from.requestSyncFrame();
-        }
+        // CONFIG 之后立刻保证有一个 IDR：首次连接、旋转切换和 SPS/PPS 变化都需要。
+        from.requestSyncFrame();
         publish();
     }
 
@@ -594,14 +689,34 @@ public class CaptureService extends Service {
                 if (!running || encoder != from) {
                     return;
                 }
-                Log.e(TAG, "encoder died: " + message);
-                lastError = "编码器异常：" + message;
-                running = false;
-                cleanupLocked();
-                publish();
-                stopSelf();
+                Log.e(TAG, "encoder died, rebuilding: " + message);
+                lastError = "编码器异常，正在重建：" + message;
+                // 复用同一个 VirtualDisplay 重建编码器；失败会保留错误并允许后续重试，
+                // 不因为一次编码器错误就结束整个串流会话。
+                rebuildEncoder(encWidth, encHeight);
+                notifyWarn("编码器异常，已尝试自动恢复：" + message);
             }
         });
+        // 若重建失败（encoder 仍指向已死的旧实例），冷却后继续尝试（最多 10 次）。
+        retryDeadEncoder(from, h, 0);
+    }
+
+    private void retryDeadEncoder(Encoder from, Handler h, int attempt) {
+        if (attempt >= 10) {
+            return;
+        }
+        h.postDelayed(() -> {
+            synchronized (opLock) {
+                if (!running || encoder != from) {
+                    return;
+                }
+                lastRebuildAttemptMs = 0;
+                rebuildEncoder(encWidth, encHeight);
+                if (encoder == from) {
+                    retryDeadEncoder(from, h, attempt + 1);
+                }
+            }
+        }, 1500);
     }
 
     private void onAudioStopped(String reason) {
@@ -758,7 +873,6 @@ public class CaptureService extends Service {
 
         MediaCodec codec;
         Surface inputSurface;
-        VirtualDisplay virtualDisplay;
         Thread thread;
         volatile boolean active = true;
         String lastError;
@@ -777,7 +891,8 @@ public class CaptureService extends Service {
             this.height = height;
         }
 
-        boolean start() {
+        /** 只创建编码器与输入 Surface，不接触 VirtualDisplay。 */
+        boolean prepare() {
             try {
                 codec = createConfiguredCodec();
                 try {
@@ -787,28 +902,23 @@ public class CaptureService extends Service {
                 }
                 inputSurface = codec.createInputSurface();
                 codec.start();
-
-                DisplayManager dm = (DisplayManager) getSystemService(DISPLAY_SERVICE);
-                if (dm == null) {
-                    throw new IllegalStateException("DisplayManager 不可用");
-                }
-                int density = getResources().getDisplayMetrics().densityDpi;
-                int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR
-                        | DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC;
-                virtualDisplay = projection.createVirtualDisplay("LanCast", width, height, density,
-                        flags, inputSurface, null, mgrHandler);
-                if (virtualDisplay == null) {
-                    throw new IllegalStateException("createVirtualDisplay 失败");
-                }
-                thread = new Thread(this::loop, "LanCast-video");
-                thread.start();
                 return true;
             } catch (Exception e) {
-                Log.e(TAG, "encoder start failed", e);
+                Log.e(TAG, "encoder prepare failed", e);
                 lastError = e.getMessage() != null ? e.getMessage() : e.toString();
                 release();
                 return false;
             }
+        }
+
+        /** VirtualDisplay 已切到本编码器的 inputSurface 后再启动输出线程。 */
+        void startOutput() {
+            if (thread != null || codec == null) {
+                return;
+            }
+            thread = new Thread(this::loop, "LanCast-video");
+            thread.setDaemon(true);
+            thread.start();
         }
 
         private MediaCodec createConfiguredCodec() throws Exception {
@@ -981,6 +1091,10 @@ public class CaptureService extends Service {
         }
 
         private void handleOutput(MediaCodec c, int index, MediaCodec.BufferInfo info) {
+            // 旋转切换后，旧编码器可能还有最后一两帧在途；直接丢弃。
+            if (Encoder.this != CaptureService.this.encoder) {
+                return;
+            }
             if (info.size <= 0) {
                 return;
             }
@@ -1083,15 +1197,6 @@ public class CaptureService extends Service {
                     t.join(1000);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                }
-            }
-            VirtualDisplay vd = virtualDisplay;
-            virtualDisplay = null;
-            if (vd != null) {
-                try {
-                    vd.release();
-                } catch (Exception ignored) {
-                    // ignore
                 }
             }
             Surface s = inputSurface;

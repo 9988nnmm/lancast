@@ -27,6 +27,8 @@ final class LanCastClient: ObservableObject {
     private let netQueue = DispatchQueue(label: "dev.yg.lancast.network")
     private let clock = PlaybackClock()
     private let audio = AudioPlayer()
+    /// 独立音频 TCP 通道（a2 能力）；避免音频被视频包堵在同一个 socket 后面。
+    private let audioChannel = AudioChannel()
 
     /// 只在主线程访问。
     private var attachedRenderer: VideoRenderer?
@@ -36,6 +38,8 @@ final class LanCastClient: ObservableObject {
     private var phase: Phase = .idle
     private var buffer = Data()
     private var pairCode = ""
+    private var host = ""
+    private var port: UInt16 = 0
     private var authSent = false
     private var handshakeTimeoutWork: DispatchWorkItem?
     private var statsWork: DispatchWorkItem?
@@ -62,12 +66,18 @@ final class LanCastClient: ObservableObject {
                 self?.notice = message
             }
         }
+        audioChannel.onAudio = { [weak self] ptsUs, pcm in
+            self?.netQueue.async { [weak self] in
+                self?.handleAudioFrame(ptsUs: ptsUs, pcm: pcm)
+            }
+        }
     }
 
     deinit {
         handshakeTimeoutWork?.cancel()
         statsWork?.cancel()
         connection?.cancel()
+        audioChannel.stop()
     }
 
     // MARK: - Public API
@@ -101,6 +111,8 @@ final class LanCastClient: ObservableObject {
             let currentGeneration = self.generation
 
             self.pairCode = normalizedCode
+            self.host = trimmedHost
+            self.port = port
             self.authSent = false
             self.phase = .handshake
             self.buffer.removeAll(keepingCapacity: true)
@@ -303,6 +315,7 @@ final class LanCastClient: ObservableObject {
         handshakeTimeoutWork = nil
         statsWork?.cancel()
         statsWork = nil
+        audioChannel.stop()
         if let connection = connection {
             connection.stateUpdateHandler = nil
             connection.cancel()
@@ -447,6 +460,7 @@ final class LanCastClient: ObservableObject {
             phase = .frames
             handshakeTimeoutWork?.cancel()
             handshakeTimeoutWork = nil
+            audioChannel.start(host: host, port: port, code: pairCode)
             let now = CACurrentMediaTime()
             windowStart = now
             windowBytes = 0
@@ -465,7 +479,8 @@ final class LanCastClient: ObservableObject {
         let key = SymmetricKey(data: Data(pairCode.utf8))
         let mac = HMAC<SHA256>.authenticationCode(for: Data(nonce.utf8), using: key)
         let hex = mac.map { String(format: "%02x", $0) }.joined()
-        let line = "AUTH \(hex)\n"
+        // a2：声明支持独立音频通道，服务端将把 AUDIO 帧改走第二条 TCP。
+        let line = "AUTH \(hex) a2\n"
         authSent = true
         conn.send(content: Data(line.utf8), completion: .contentProcessed { [weak self] error in
             guard let self = self, let error = error, self.connection === conn else { return }
@@ -496,10 +511,7 @@ final class LanCastClient: ObservableObject {
             // AUDIO: pts_us i64 BE + PCM s16le
             guard payload.count > 8, let ptsUs = payload.readInt64BE(at: 0) else { return }
             let pcm = payload.subdata(in: (payload.startIndex + 8)..<payload.endIndex)
-            guard !pcm.isEmpty else { return }
-            let targetHost = clock.targetHostSeconds(forPtsUs: ptsUs)
-            totalAudioChunks += 1
-            audio.enqueue(pcm: pcm, targetHostSeconds: targetHost)
+            handleAudioFrame(ptsUs: ptsUs, pcm: pcm)
 
         case 0x05:
             handleStatus(payload)
@@ -508,6 +520,14 @@ final class LanCastClient: ObservableObject {
             // 未知 type：按协议丢弃该帧。
             break
         }
+    }
+
+    /// 主连接残留 AUDIO（旧服务端）与独立音频通道都走这里；只在 netQueue 上执行。
+    private func handleAudioFrame(ptsUs: Int64, pcm: Data) {
+        guard phase == .frames, !pcm.isEmpty else { return }
+        let targetHost = clock.targetHostSeconds(forPtsUs: ptsUs, stream: .audio)
+        totalAudioChunks += 1
+        audio.enqueue(pcm: pcm, targetHostSeconds: targetHost)
     }
 
     private func handleConfig(_ payload: Data) {
