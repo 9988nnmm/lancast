@@ -126,9 +126,9 @@ bash ios/build.sh
 GitHub Actions（`.github/workflows/build.yml`）会在 `main` 分支推送或手动触发时：
 
 1. Ubuntu 上跑 Android 纯 JVM 协议测试 + Python 协议冒烟，再用 SDK 34 + build-tools 生成并签名 `LanCast-android.apk`；
-2. macOS 上用 `swiftc` 直接编译 Swift 源码、ad-hoc 签名并打包 `LanCast-ios-unsigned.ipa`；
-3. 在 Android 模拟器冷启动 APK、在 iOS 模拟器冷启动 App，并各上传一张截图作为证据；
-4. 以上四个任务都成功后，才更新 `lancast-latest` Release 的上述两个文件。
+2. macOS（`macos-15-intel`，避开 arm64 队列）上用 `swiftc` 编译 Swift 源码、ad-hoc 签名并打包 `LanCast-ios-unsigned.ipa`，随后在 iOS 模拟器里冷启动 App 并上传截图；
+3. 在 Android 模拟器里冷启动 APK 并上传截图与 logcat；
+4. 以上三个任务都成功后，才更新 `lancast-latest` Release 的上述两个文件。
 
 ## 目录结构
 

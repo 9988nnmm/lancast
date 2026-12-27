@@ -67,7 +67,7 @@ jobs:
 
   ios:
     name: iOS unsigned IPA
-    runs-on: macos-14
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -92,13 +92,6 @@ jobs:
           name: LanCast-ios
           path: ios/build/LanCast-ios-unsigned.ipa
           if-no-files-found: error
-
-  ios-simulator:
-    name: iOS Simulator launch smoke
-    runs-on: macos-14
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
 
       - name: Build and launch in iOS Simulator
         run: bash ios/sim_smoke.sh
@@ -155,7 +148,7 @@ jobs:
 
   release:
     name: Publish latest release
-    needs: [android, ios, ios-simulator, android-emulator]
+    needs: [android, ios, android-emulator]
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     steps:
