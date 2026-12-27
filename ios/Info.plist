@@ -37,6 +37,12 @@
     </array>
     <key>UILaunchScreen</key>
     <dict/>
+    <!-- iOS 26/27 SDK 起必须使用 UIScene 生命周期，否则 AppDelegate.window 不会被显示（黑屏）。 -->
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key>
+        <false/>
+    </dict>
     <key>UIRequiresFullScreen</key>
     <false/>
     <key>UIUserInterfaceStyle</key>

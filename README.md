@@ -126,8 +126,8 @@ bash ios/build.sh
 GitHub Actions（`.github/workflows/build.yml`）会在 `main` 分支推送或手动触发时：
 
 1. Ubuntu 上跑 Android 纯 JVM 协议测试 + Python 协议冒烟，再用 SDK 34 + build-tools 生成并签名 `LanCast-android.apk`；
-2. macOS（`macos-15-intel`，避开 arm64 队列）上用 `swiftc` 编译 Swift 源码、ad-hoc 签名并打包 `LanCast-ios-unsigned.ipa`，随后在 iOS 模拟器里冷启动 App 并上传截图；
-3. 在 Android 模拟器里冷启动 APK 并上传截图与 logcat；
+2. macOS（`macos-15-intel`，避开 arm64 队列）上用 `swiftc` 编译 Swift 源码、ad-hoc 签名并打包 `LanCast-ios-unsigned.ipa`，随后在 iOS 模拟器里冷启动 App，轮询截图直到出现非黑屏首屏（`scripts/check_screenshot.py`）并上传；
+3. 在 Android 模拟器里冷启动 APK，检查首屏截图不是黑屏，并上传截图与 logcat；
 4. 以上三个任务都成功后，才更新 `lancast-latest` Release 的上述两个文件。
 
 ## 目录结构
@@ -139,7 +139,7 @@ lancast/
     test/                  纯 JVM 协议测试
     build.sh               本地/CI 构建脚本
   ios/                     iOS 客户端（原生 Swift，无第三方依赖）
-    Sources/               AppDelegate、ContentView、网络/解码/音频/触摸
+    Sources/               AppDelegate/SceneDelegate、ContentView、网络/解码/音频/触摸
     build.sh               swiftc 直接编译 + ad-hoc 签名 + IPA 打包
   scripts/smoke_test.py    协议冒烟测试（Python 标准库）
   docs/                    协议、架构、使用与排障

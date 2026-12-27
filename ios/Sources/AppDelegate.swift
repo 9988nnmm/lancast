@@ -1,18 +1,20 @@
 import UIKit
-import SwiftUI
 
-/// 无 storyboard 的 UIKit 入口：创建 UIWindow，根控制器为 UIHostingController(ContentView)。
+/// App 进程入口。UI 窗口由 SceneDelegate 按 UIScene 生命周期创建。
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
-    var window: UIWindow?
-
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        let window = UIWindow(frame: UIScreen.main.bounds)
-        let hostingController = UIHostingController(rootView: ContentView())
-        hostingController.view.backgroundColor = .black
-        window.rootViewController = hostingController
-        window.makeKeyAndVisible()
-        self.window = window
         return true
+    }
+
+    // Info.plist 的 UIApplicationSceneManifest 只声明支持单窗口，不写死 delegate 类名；
+    // 由这里动态指定 SceneDelegate，避免手工编译时 $(PRODUCT_MODULE_NAME) 未展开的问题。
+    func application(_ application: UIApplication,
+                     configurationForConnecting connectingSceneSession: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let configuration = UISceneConfiguration(name: "Default Configuration",
+                                                 sessionRole: connectingSceneSession.role)
+        configuration.delegateClass = SceneDelegate.self
+        return configuration
     }
 }

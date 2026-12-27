@@ -195,7 +195,7 @@ Android 旋转屏幕后约 500 ms 内，服务端重建编码器并下发新 CON
 
 ### 真机验证建议清单
 
-CI 会在每次推送时运行 Android 纯 JVM 测试、Python 协议冒烟、APK/IPA 构建、Android 模拟器冷启动冒烟和 iOS 模拟器冷启动冒烟；全部通过后才发布 Release。以下项目仍需要在实体设备上确认：
+CI 会在每次推送时运行 Android 纯 JVM 测试、Python 协议冒烟、APK/IPA 构建、Android 模拟器冷启动冒烟和 iOS 模拟器冷启动冒烟（含首屏非黑屏截图检查，使用 UIScene 生命周期）；全部通过后才发布 Release。以下项目仍需要在实体设备上确认：
 
 1. Android 录屏授权后出现画面，锁屏/息屏后状态符合预期；
 2. 60 fps / 16 Mbps 在 5 GHz Wi-Fi 下的延迟与音画同步；

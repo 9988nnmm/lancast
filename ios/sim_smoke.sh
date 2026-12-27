@@ -93,21 +93,28 @@ if [ -z "$PID" ]; then
   exit 1
 fi
 
-sleep 5
-if ! kill -0 "$PID" 2>/dev/null; then
-  echo "error: LanCast exited within 5s (crash?)" >&2
-  xcrun simctl spawn "$UDID" log show --last 1m --predicate 'process == "LanCast"' --style compact 2>/dev/null | tail -n 80 || true
-  exit 1
-fi
+SHOT="$ART_DIR/ios-simulator.png"
+echo "==> waiting for app to draw a non-black first frame"
+DRAWN=0
+for attempt in 1 2 3 4 5 6 7 8; do
+  sleep 2
+  if ! kill -0 "$PID" 2>/dev/null; then
+    echo "error: LanCast exited during startup (attempt $attempt)" >&2
+    xcrun simctl spawn "$UDID" log show --last 2m --predicate 'process == "LanCast"' --style compact 2>/dev/null | tail -n 120 || true
+    exit 1
+  fi
+  xcrun simctl io "$UDID" screenshot "$SHOT"
+  SIZE="$(stat -f%z "$SHOT")"
+  echo "attempt=$attempt screenshot bytes=$SIZE"
+  if [ "$SIZE" -ge 5000 ] && python3 "$HERE/../scripts/check_screenshot.py" "$SHOT" --min-bright 0.02; then
+    DRAWN=1
+    break
+  fi
+done
 
-echo "==> app alive, pid=$PID; capturing screenshot"
-xcrun simctl io "$UDID" screenshot "$ART_DIR/ios-simulator.png"
-
-# 检查首屏是否包含可见文字（用 UI 测试不可用，退而求其次检查截图大小和 SwiftUI 进程存活）。
-SIZE="$(stat -f%z "$ART_DIR/ios-simulator.png")"
-echo "screenshot bytes=$SIZE"
-if [ "$SIZE" -lt 5000 ]; then
-  echo "error: screenshot suspiciously small" >&2
+if [ "$DRAWN" -ne 1 ]; then
+  echo "error: app is alive but never drew a visible screen (black screen?)" >&2
+  xcrun simctl spawn "$UDID" log show --last 2m --predicate 'process == "LanCast"' --style compact 2>/dev/null | tail -n 120 || true
   exit 1
 fi
 

@@ -133,7 +133,9 @@ jobs:
           profile: pixel_6
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -camera-front none
-          script: bash scripts/android_emulator_smoke.sh emulator/apk/LanCast-android.apk screenshots
+          script: |
+            bash scripts/android_emulator_smoke.sh emulator/apk/LanCast-android.apk screenshots
+            python3 scripts/check_screenshot.py screenshots/android-main.png --min-bright 0.02
 
       - name: Upload Android emulator evidence
         if: always()

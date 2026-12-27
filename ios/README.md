@@ -9,7 +9,8 @@
 ```
 ios/
   Sources/
-    AppDelegate.swift      @main UIKit 入口（UIWindow + UIHostingController）
+    AppDelegate.swift      @main UIKit 入口（返回 SceneDelegate 的场景配置）
+    SceneDelegate.swift    UIScene 生命周期入口（UIWindow + UIHostingController）
     ContentView.swift      连接页 + 串流页（SwiftUI）
     LanCastClient.swift    NWConnection 握手/鉴权/帧解析/控制发送 + 状态机
     PlaybackClock.swift    音视频共享的宿主时钟锚点（120ms playoutDelay）
@@ -82,3 +83,4 @@ mkdir -p build/ipa/Payload && cp -R build/LanCast.app build/ipa/Payload/
 - 需要 iOS 15.0+，arm64。无图标（系统使用默认占位图标）。
 - 断线/出错会清理连接并停止音视频，界面回到连接页显示错误原因。
 - 本工程只使用 iOS 15.0 及以下可用的 API（`@FocusState` 等 SwiftUI API 为 iOS 15 引入），未使用 iOS 16+ API。
+- **必须使用 UIScene 生命周期**：从 iOS 26/27 SDK 起，仍用 `AppDelegate.window` 的旧式入口会被系统忽略（进程存活但黑屏）。本工程由 `AppDelegate.application(_:configurationForConnecting:options:)` 返回 `SceneDelegate`，并在 `scene(_:willConnectTo:options:)` 中创建窗口。
